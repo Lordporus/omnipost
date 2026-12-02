@@ -66,13 +66,18 @@ def test_config_files_match_schedule_and_media_contract(filename: str) -> None:
 
 
 def test_config_credentials_preserved_and_example_sanitized() -> None:
-    live_cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     example_cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
-
-    assert live_cfg["handle"] == "Lordporus"
-    assert live_cfg["platforms"]["bluesky"]["app_password"]
     assert example_cfg["handle"] == "yourhandle_without_the_at"
     assert "app_password" not in example_cfg["platforms"]["bluesky"]
+
+    cfg_path = ROOT / "config.json"
+    if cfg_path.exists():
+        live_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        # In CI, config.json is copied from config.example.json; only check live
+        # credentials when a customized local config.json is present.
+        if live_cfg != example_cfg:
+            assert live_cfg["handle"] == "Lordporus"
+            assert live_cfg["platforms"]["bluesky"]["app_password"]
 
 
 def test_setup_scheduler_ps1_silent_pythonw_and_no_wake() -> None:
