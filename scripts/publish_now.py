@@ -345,8 +345,17 @@ def main(argv: list[str] | None = None) -> int:
                     tailored_media_types[plat] = str(p_val["media_type"]).strip()
                 if p_val.get("document_title"):
                     tailored_metadata.setdefault(plat, {})["document_title"] = str(p_val["document_title"]).strip()
+                if p_val.get("reply_text"):
+                    tailored_metadata.setdefault(plat, {})["reply_text"] = str(p_val["reply_text"]).strip()
+                if p_val.get("alt_text"):
+                    tailored_metadata.setdefault(plat, {})["alt_text"] = str(p_val["alt_text"]).strip()
             elif isinstance(p_val, str) and p_val.strip():
                 tailored_texts[plat] = p_val.strip()
+
+            if not tailored_metadata.get(plat, {}).get("reply_text") and draft_data.get("reply_text"):
+                tailored_metadata.setdefault(plat, {})["reply_text"] = str(draft_data["reply_text"]).strip()
+            if not tailored_metadata.get(plat, {}).get("alt_text") and draft_data.get("alt_text"):
+                tailored_metadata.setdefault(plat, {})["alt_text"] = str(draft_data["alt_text"]).strip()
 
     uniform_text = (args.text or "").strip()
     if not uniform_text and draft_data.get("text"):

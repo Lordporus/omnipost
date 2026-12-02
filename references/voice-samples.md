@@ -4,86 +4,42 @@
 ## Winning Samples
 
 ### X
-### X
-Local LLMs on Apple Silicon now hit 85 tok/s on 4-bit quantizations.
+Cut our Playwright/CDP scraper memory by 68% (from 2.4 GB to 760 MB) by reusing one persistent browser context and blocking font/media requests at the protocol level.
 
-Cloud inference costs $0.002 per call. At 50,000 daily agent tasks, running on local hardware saves $3,000/mo while dropping latency by 60%.
+Most multi-agent browser failures are just OOM kills disguised as selector timeouts.
 
-Sovereign compute beats API subscriptions.
-
----
-
-Solo founders in 2026 aren't competing on hours worked.
-
-They're competing on agentic pipelines:
-- Automated lead triage
-- Autonomous research scrapers
-- Code generation loops
-
-One engineer with the right orchestration now matches an 8-person team.
+What is the highest-leverage browser optimization that saved your production pipeline?
 
 ---
 
-Daily AI updates | Day 1
+Open-sourced our deterministic JSON-ledger publisher after 3 weeks of debugging duplicate posts on flaky residential Wi-Fi.
 
-Vector search is no longer the bottleneck in agentic workflows.
+State transitions are atomic, idempotent, and verified via profile readback before marking a slot done.
 
-The real edge is deterministic state machines + tool calling with strict schemas.
+How are you preventing double-posts when a network call times out mid-flight?
 
-LLMs decide intent, but code must enforce execution. Don't build toys.
+### LinkedIn
+We kept losing 2-3 hours a week to silent browser automation failures. A modal would fail to hydrate, the script would time out, and nobody knew whether the post actually went live.
 
----
+Last sprint we replaced fire-and-forget clicks with a strict three-stage contract: hydration gate, protocol-level file attachment, and profile readback verification.
 
-The solopreneur model inverted: hiring more headcount adds coordination drag, while deploying 3-4 specialized agents compounds throughput.
+Failure rate dropped from 18% to under 1% across 90+ scheduled runs, and failed jobs now capture redacted DOM + screenshot artifacts automatically.
 
-Triage, deep research, code reviews & customer ops run 24/7.
+Swipe through the carousel below for the exact state-machine breakdown and verification checklist.
 
-Scale your leverage, not your overhead. One operator is now an agency.
-
-### Bluesky
-OmniPost V2 live test: multi-platform sync active across X, Bluesky, LinkedIn, and Threads.
-
----
-
-Building autonomous AI pipelines isn't about model size—it's about deterministic guardrails. When every agent step is constrained by strict schemas and real-time verification, hallucination drops to zero.
-
----
-
-Deterministic state machines beat brittle LLM retry loops every single time in production. Combine atomic ledgers with local CDP automation to eliminate duplicate posts and flaky API failures.
+#BrowserAutomation #DevTools #ProductionEngineering
 
 ### Threads
-OmniPost V2 live test: multi-platform sync active across X, Bluesky, LinkedIn, and Threads.
+Spent 4 hours chasing a race condition in our LinkedIn ProseMirror composer where `Input.insertText` fired 200ms before the modal finished mounting.
 
----
+A 20-line hydration poll fixed what three retry loops couldn't.
 
-OmniPost V2 live test: multi-platform sync active across X, Bluesky, LinkedIn, and Threads.
+Which editor framework has given you the worst automation headaches lately?
 
----
-
-Building autonomous AI pipelines isn't about model size—it's about deterministic guardrails. When every agent step is constrained by strict schemas and real-time verification, hallucination drops to zero.
-
-### Linkedin
-OmniPost V2 live test: multi-platform sync active across X, Bluesky, LinkedIn, and Threads.
-
----
-
-OmniPost V2 live test: multi-platform sync active across X, Bluesky, LinkedIn, and Threads.
-
----
-
-Building autonomous AI pipelines isn't about model size—it's about deterministic guardrails. When every agent step is constrained by strict schemas and real-time verification, hallucination drops to zero.
+### Bluesky
+Shipped an idempotent CDP publishing pipeline in Python stdlib with zero Selenium/Playwright bloat: atomic state locks, per-platform byte/grapheme counters, and redacted failure artifacts. #BuildInPublic #OpenSource
 
 ## Anti-Patterns / Do Not Emulate (Low Engagement)
-- "Most agent failures stem from unconstrained loops, not model intelligence.  I..." (Platform: x, Score: 0.0)
-- "The mistake teams make with AI agents in 2026 is dumping everything into the ..." (Platform: x, Score: 0.0)
-- "OmniPost V2 live test: multi-platform sync active across X, Bluesky, LinkedIn..." (Platform: x, Score: 0.0)
-- "Mercury 3: Diffusion at scale. Mercury 3: Diffusion at scale" (Platform: bluesky, Score: 0.0)
-- "Docker is weird  • Deterministic state execution outperforms retry loops • De..." (Platform: bluesky, Score: 0.0)
-- "Here are the top AI agents that can live in your text messages. We created a ..." (Platform: bluesky, Score: 0.0)
-- "The hardest part of autonomous AI systems isn't prompt crafting—it's determin..." (Platform: threads, Score: 0.0)
-- "Deterministic state machines beat brittle LLM retry loops every single time i..." (Platform: threads, Score: 0.0)
-- "Deterministic state machines beat brittle LLM retry loops every single time i..." (Platform: threads, Score: 0.0)
-- "The hardest part of autonomous AI systems isn't prompt crafting—it's determin..." (Platform: linkedin, Score: 0.0)
-- "The hardest part of autonomous AI systems isn't prompt crafting—it's determin..." (Platform: linkedin, Score: 0.0)
-- "The hardest part of autonomous AI systems isn't prompt crafting—it's determin..." (Platform: linkedin, Score: 0.0)
+- "Agent failures often trace back to harness friction rather than missing int..." (Platform: x, Score: 0.25)
+- "Why do agent policies fail under strict harness constraints? Models often p..." (Platform: x, Score: 0.35)
 <!-- auto-samples-end -->

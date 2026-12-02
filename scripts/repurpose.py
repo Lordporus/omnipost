@@ -53,6 +53,125 @@ CATEGORY_HASHTAGS: dict[str, list[str]] = {
 }
 DEFAULT_HASHTAGS: list[str] = ["AI", "Engineering"]
 
+_URL_RE = re.compile(r"https?://[^\s<>\"'()]+")
+
+_REPLY_QUESTIONS: dict[str, str] = {
+    "github_repo": "How would you wire this into your current stack?",
+    "roi_case_study": "Which cost or latency bottleneck is hitting your prod runs hardest right now?",
+    "prod_fix": "Which edge case broke your last production deploy?",
+    "workflow_diagram": "Where does this pipeline shape break down in your setup?",
+}
+_DEFAULT_REPLY_QUESTION = "How are you handling this tradeoff in your own stack?"
+
+
+def strip_external_urls(text: str) -> str:
+    """Remove external http(s) URLs from main post copy while keeping paragraph breaks."""
+    raw = str(text or "")
+    if not _URL_RE.search(raw):
+        return raw.strip()
+    # Remove optional "Repo: <url>" / "Source: <url>" / "(<url>)" wrappers first.
+    cleaned = re.sub(
+        r"(?i)\b(?:repo|source|link|url)\s*:\s*https?://[^\s<>\"'()]+",
+        "",
+        raw,
+    )
+    cleaned = re.sub(r"\(\s*https?://[^\s<>\"'()]+\s*\)", "", cleaned)
+    cleaned = _URL_RE.sub("", cleaned)
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip(" \t") for line in cleaned.splitlines()]
+    # Collapse runs of 3+ empty lines to a single blank line
+    out_lines: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line:
+            blank_run += 1
+            if blank_run <= 1 and out_lines:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(line)
+    return "\n".join(out_lines).strip()
+
+
+def extract_reply_text(
+    topic_data: dict[str, Any] | None,
+    raw_texts: list[str] | None = None,
+) -> str:
+    """Build Reply #1 / First Comment text from explicit reply_text or repo/source URLs."""
+    data = topic_data or {}
+    explicit = str(data.get("reply_text") or "").strip()
+    if explicit:
+        return explicit
+
+    candidate_url = ""
+    for key in ("repo_url", "url", "source_url", "link"):
+        val = str(data.get(key) or "").strip()
+        if val and _URL_RE.match(val):
+            candidate_url = val
+            break
+
+    if not candidate_url and raw_texts:
+        for txt in raw_texts:
+            m = _URL_RE.search(str(txt or ""))
+            if m:
+                candidate_url = m.group(0).rstrip(".,!?:;")
+                break
+
+    if not candidate_url:
+        return ""
+    lowered = candidate_url.lower()
+    if "github.com" in lowered or "gitlab.com" in lowered:
+        return f"Repo: {candidate_url}"
+    return f"Source: {candidate_url}"
+
+
+def build_alt_text(topic_data: dict[str, Any] | None) -> str:
+    """Generate concise descriptive alt text for attached media cards."""
+    data = topic_data or {}
+    explicit = str(data.get("alt_text") or "").strip()
+    if explicit:
+        return explicit[:250].strip()
+
+    headline = str(data.get("headline") or "Engineering workflow").strip()
+    category = str(data.get("category") or "TECH INSIGHT").strip()
+    points = [str(p).strip() for p in (data.get("points") or []) if str(p).strip()]
+    detail = f": {points[0]}" if points else ""
+    alt = f"Architecture breakdown card for {headline} ({category}){detail}"
+    if len(alt) <= 250:
+        return alt
+    return alt[:247].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+
+
+def _reply_question_for(pillar: str | None = None) -> str:
+    key = str(pillar or "").strip().lower()
+    return _REPLY_QUESTIONS.get(key, _DEFAULT_REPLY_QUESTION)
+
+
+def ensure_reply_question(
+    text: str,
+    platform: str,
+    pillar: str | None = None,
+) -> str:
+    """Ensure X/Threads copy ends with an open-ended technical reply question."""
+    clean = str(text or "").strip()
+    if not clean:
+        return clean
+    last_para = clean.split("\n\n")[-1].strip()
+    if last_para.endswith("?"):
+        return clean
+
+    question = _reply_question_for(pillar)
+    limit = LIMITS[platform]["max"]
+    suffix = f"\n\n{question}"
+    candidate = f"{clean}{suffix}"
+    if count_for(platform, candidate) <= limit:
+        return candidate
+
+    budget = limit - count_for(platform, suffix)
+    if budget >= 40:
+        trimmed = truncate_words(clean, budget, platform, ellipsis=".")
+        return f"{trimmed}{suffix}".strip()
+    return clean
+
 
 def hashtag_source(slot: str | None = None) -> str:
     """Which tag source the config asks for this slot: llm or category."""
@@ -99,6 +218,12 @@ def hashtags_for(
             return tags, "llm"
 
     category = str((topic_data or {}).get("category") or "").upper()
+    pillar = str((topic_data or {}).get("pillar") or "").strip().lower()
+    if platform == "bluesky" and pillar:
+        base_tags = list(CATEGORY_HASHTAGS.get(category, DEFAULT_HASHTAGS))
+        preferred = ["BuildInPublic", "OpenSource"] if pillar in ("github_repo", "workflow_diagram") else ["BuildInPublic", *base_tags]
+        tags = normalise_hashtags(preferred, platform)
+        return tags, "category"
     tags = normalise_hashtags(CATEGORY_HASHTAGS.get(category, DEFAULT_HASHTAGS), platform)
     return tags, "category"
 
@@ -126,31 +251,41 @@ def format_x(
     points: list[str],
     body: str = "",
     takeaway: str = "",
+    pillar: str | None = None,
 ) -> str:
     """Format for X: 220-275 weighted characters in a 3-beat narrative.
 
     Beat 1: Hook / Core thesis
-    Beat 2: Architectural friction / What breaks
-    Beat 3: Practical takeaway for builders
-    No bullets (•), separated by blank lines.
+    Beat 2: Architectural friction / Receipts
+    Beat 3: Open-ended technical reply question
+    No bullets (•), no external URLs, separated by blank lines.
     """
-    clean_hl = str(headline or "").strip()
-    clean_body = str(body or "").strip()
-    clean_tk = str(takeaway or "").strip()
+    clean_hl = strip_external_urls(str(headline or "").strip())
+    clean_body = strip_external_urls(str(body or "").strip())
+    clean_tk = strip_external_urls(str(takeaway or "").strip())
     raw_points = [
-        re.sub(r"^[\s•\-*▸\d.)]+", "", str(p)).strip()
+        strip_external_urls(re.sub(r"^[\s•\-*▸\d.)]+", "", str(p)).strip())
         for p in points
         if str(p).strip()
     ]
+    raw_points = [p for p in raw_points if p]
 
     beat1 = clean_hl
     if clean_body or clean_tk:
         beat2 = clean_body or (raw_points[0] if raw_points else "")
-        beat3 = clean_tk or (raw_points[-1] if len(raw_points) > 1 else "")
+        beat3 = clean_tk if clean_tk.endswith("?") else _reply_question_for(pillar)
         beats = [b for b in (beat1, beat2, beat3) if b]
     else:
-        beats = [b for b in (beat1, *raw_points[:3]) if b]
+        core_points = raw_points[:2] if len(raw_points) >= 2 else raw_points[:1]
+        if core_points and core_points[-1].endswith("?"):
+            beats = [b for b in (beat1, *core_points) if b]
+        elif raw_points:
+            beats = [b for b in (beat1, *core_points, _reply_question_for(pillar)) if b]
+        else:
+            beats = [b for b in (beat1,) if b]
     text = "\n\n".join(beats).strip()
+    if raw_points or clean_body or clean_tk:
+        text = ensure_reply_question(text, "x", pillar=pillar)
     return fit("x", text)
 
 
@@ -198,20 +333,21 @@ def format_linkedin(
     takeaway: str = "",
     media_type: str | None = None,
 ) -> str:
-    """Format for LinkedIn: 500-2500 chars with thoughtful spacing, zero bullets, and closing tags."""
-    clean_hl = str(headline or "").strip()
-    clean_body = str(body or "").strip()
+    """Format for LinkedIn: 700-1,200 char story/teardown copy (500-2500 bounds), zero bullets, no external URLs."""
+    clean_hl = strip_external_urls(str(headline or "").strip())
+    clean_body = strip_external_urls(str(body or "").strip())
     raw_points = [
-        re.sub(r"^[\s•\-*▸\d.)]+", "", str(point)).strip()
+        strip_external_urls(re.sub(r"^[\s•\-*▸\d.)]+", "", str(point)).strip())
         for point in points
         if str(point).strip()
     ]
+    raw_points = [p for p in raw_points if p]
     # Deduplicate points that mirror body, keeping up to 2 for concise narrative
     clean_points = [p for p in raw_points if not _is_similar(clean_body, p, threshold=0.6)][:2]
     if not clean_points and raw_points:
         clean_points = raw_points[:1]
 
-    clean_tk = str(takeaway or "").strip()
+    clean_tk = strip_external_urls(str(takeaway or "").strip())
     # Deduplicate takeaway if it mirrors last displayed point
     if clean_tk and clean_points and _is_similar(clean_tk, clean_points[-1], threshold=0.6):
         clean_tk = ""
@@ -235,7 +371,7 @@ def format_linkedin(
         lines.extend(["", f"The takeaway: {clean_tk}"])
 
     if media_type == "carousel":
-        lines.extend(["", "See the carousel below for the full visual breakdown."])
+        lines.extend(["", "Swipe through the carousel below for the full visual breakdown."])
     elif media_type == "image":
         lines.extend(["", "See the visual breakdown above."])
 
@@ -249,8 +385,9 @@ def format_threads(
     takeaway: str = "",
     body: str = "",
     points: list[str] | None = None,
+    pillar: str | None = None,
 ) -> str:
-    """Format for Meta Threads: 250-480 characters in a conversational 3-beat narrative."""
+    """Format for Meta Threads: 250-480 characters in a conversational 3-beat narrative ending with an open-ended reply question."""
     clean_hl = str(headline or "").strip()
     clean_tk = str(takeaway or "").strip()
     clean_body = str(body or "").strip()
@@ -275,6 +412,8 @@ def format_threads(
         sections.append(clean_points[-1])
 
     full_text = "\n\n".join(section for section in sections if section).strip()
+    if clean_body or clean_tk or clean_points:
+        full_text = ensure_reply_question(full_text, "threads", pillar=pillar)
     return fit("threads", full_text)
 
 
@@ -350,16 +489,26 @@ def repurpose_topic(
     )
     link_media_type = "carousel" if requested_carousel else "image"
 
+    pillar = str(topic_data.get("pillar") or "").strip().lower() or None
+    reply_text = extract_reply_text(
+        topic_data,
+        raw_texts=[native_text("x"), native_text("linkedin"), native_text("threads")],
+    )
+    alt_text = build_alt_text(topic_data)
+
     # Calibrated synthesis for each platform. Native copy is preserved only when
     # it already fits the platform contract; otherwise the formatter rebuilds it.
-    x_text = _calibrated_native_text("x", native_text("x")) or format_x(
-        headline, points, body=body, takeaway=takeaway
+    raw_native_x = native_text("x")
+    stripped_native_x = strip_external_urls(raw_native_x)
+    x_text = _calibrated_native_text("x", stripped_native_x) or format_x(
+        headline, points, body=body, takeaway=takeaway, pillar=pillar
     )
     bsky_text = _calibrated_native_text("bluesky", native_text("bluesky")) or format_bluesky(
         headline, points, body=body, takeaway=takeaway
     )
+    raw_native_li = strip_external_urls(native_text("linkedin"))
     link_text = _calibrated_native_text(
-        "linkedin", native_text("linkedin")
+        "linkedin", raw_native_li
     ) or format_linkedin(
         headline,
         body,
@@ -381,7 +530,7 @@ def repurpose_topic(
             )
     thrd_text = _calibrated_native_text(
         "threads", native_text("threads")
-    ) or format_threads(headline, takeaway, body, points)
+    ) or format_threads(headline, takeaway, body, points, pillar=pillar)
 
     media_map: dict[str, Any] = {
         "x": [],
@@ -492,29 +641,40 @@ def repurpose_topic(
         linkedin_payload["document_title"] = document_title
     if link_tags:
         linkedin_payload["tag_source"] = link_source
+    if reply_text:
+        linkedin_payload["reply_text"] = reply_text
 
     bluesky_payload: dict[str, Any] = {
         "enabled": True,
         "text": bsky_text,
         "media": media_map.get("bluesky", []),
         "media_type": "image",
+        "alt_text": alt_text,
     }
     if bsky_tags:
         bluesky_payload["tag_source"] = bsky_source
 
+    x_payload: dict[str, Any] = {
+        "enabled": True,
+        "text": x_text,
+        "media": media_map.get("x", []),
+        "media_type": "image",
+    }
+    if reply_text:
+        x_payload["reply_text"] = reply_text
+
+    threads_payload: dict[str, Any] = {
+        "enabled": True,
+        "text": thrd_text,
+        "media": media_map.get("threads", []),
+        "media_type": "image",
+    }
+    if reply_text:
+        threads_payload["reply_text"] = reply_text
+
     return {
-        "x": {
-            "enabled": True,
-            "text": x_text,
-            "media": media_map.get("x", []),
-            "media_type": "image",
-        },
+        "x": x_payload,
         "bluesky": bluesky_payload,
         "linkedin": linkedin_payload,
-        "threads": {
-            "enabled": True,
-            "text": thrd_text,
-            "media": media_map.get("threads", []),
-            "media_type": "image",
-        },
+        "threads": threads_payload,
     }

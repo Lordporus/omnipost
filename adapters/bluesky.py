@@ -312,7 +312,7 @@ class BlueskyAdapter(PlatformAdapter):
                 for img_path in payload.media_paths[:4]:
                     blob = self.upload_blob(img_path)
                     images_data.append({
-                        "alt": payload.extra_metadata.get("alt_text", "OmniPost image"),
+                        "alt": str(payload.extra_metadata.get("alt_text") or "").strip() or "OmniPost image",
                         "image": blob,
                     })
 

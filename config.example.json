@@ -23,7 +23,7 @@
     "linkedin": {
       "enabled": false,
       "profile_url": "https://www.linkedin.com/in/your-profile",
-      "min_gap_hours": 4
+      "min_gap_hours": 3.5
     },
     "threads": {
       "enabled": false,
@@ -43,19 +43,24 @@
   "timezone": "local",
   "_timezone_hint": "e.g. 'Asia/Kolkata', 'America/New_York', or 'local' for the machine's timezone",
 
-  "slots": ["13:00", "16:00", "20:00", "00:00"],
-  "jitter_minutes": 45,
+  "slots": ["13:00", "17:00", "21:30"],
+  "jitter_minutes": 30,
   "min_gap_hours": 3,
+  "pillar_rotation": {
+    "13:00": "github_repo",
+    "17:00": ["roi_case_study", "prod_fix"],
+    "21:30": "workflow_diagram"
+  },
 
   "ai_update_enabled": true,
-  "ai_update_slot": "16:00",
+  "ai_update_slot": "17:00",
   "ai_update_header": "Daily AI updates | Day {day}",
 
   "research_hour": 11,
   "window_hours": 36,
 
-  "subreddits": ["LocalLLaMA", "artificial", "singularity", "ChatGPTCoding", "n8n", "SideProject"],
-  "x_queries": ["AI agents", "AI coding", "open source LLM", "developer tools"],
+  "subreddits": ["n8n", "selfhosted", "SideProject", "Entrepreneur", "LocalLLaMA", "ExperiencedDevs", "ChatGPTCoding", "programming"],
+  "x_queries": ["AI automation workflow", "open source AI agent", "self hosted AI"],
 
   "feeds": {
     "techcrunch-ai": "https://techcrunch.com/category/artificial-intelligence/feed/",
@@ -70,6 +75,13 @@
   "publish": {
     "_retry_failed_hint": "false keeps failed posts from being retried automatically; submitted_unverified is never auto-retried.",
     "retry_failed": false
+  },
+
+  "voice_tone": "receipts-first, builder-practical, conversational, ends with an open reply question",
+  "media": {
+    "required": false,
+    "linkedin": "carousel",
+    "infocard_platforms": ["x", "threads", "bluesky"]
   },
 
   "browser": {

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -34,6 +35,7 @@ except ImportError:  # direct script execution
     from errors import MediaContractError
 
 ROOT = Path(__file__).resolve().parent.parent
+_LOG = logging.getLogger(__name__)
 
 # Uploaded File objects surface as blob: URLs until Threads stores them.
 PREVIEW_COUNT_JS = """
@@ -205,8 +207,14 @@ SUBMIT_POST_JS = r"""
 
 SUBMIT_CONFIRMED_JS = r"""
 (() => {
-  const ed = document.querySelector('div[contenteditable="true"][role="textbox"]')
+  const dialogEd = document.querySelector(
+    'div[role="dialog"] div[contenteditable="true"], div[role="menu"] div[contenteditable="true"]'
+  );
+  const anyEd = document.querySelector('div[contenteditable="true"][role="textbox"]')
     || document.querySelector('div[contenteditable="true"]');
+  const hasDraftText = anyEd ? (anyEd.innerText || '').trim().length > 0 : false;
+  const editorOpen = !!(dialogEd && dialogEd.offsetParent !== null) || hasDraftText;
+
   const toasts = [...document.querySelectorAll('div[role="alert"], [data-testid*="toast"], [class*="toast"], [class*="Toast"], [role="status"]')];
   const toastText = toasts.map(t => t.innerText || '').join(' ');
 
@@ -214,7 +222,7 @@ SUBMIT_CONFIRMED_JS = r"""
   const isPosted = /posted|sent|shared/i.test(toastText) || /\/post\//.test(toastText);
 
   return JSON.stringify({
-    editor_open: !!ed,
+    editor_open: editorOpen,
     posting: isPosting,
     posted: isPosted,
   });
@@ -554,7 +562,13 @@ class ThreadsAdapter(PlatformAdapter):
             # click can be swallowed and no amount of focus polling recovers it.
             trig = "not_found"
             foc_data: dict[str, Any] = {}
-            for _ in range(3):
+            for attempt in range(3):
+                if attempt > 0:
+                    try:
+                        await page.send("Page.navigate", url="https://www.threads.com/compose")
+                        await browser.settle_page(page, 6.0)
+                    except (CDPError, OSError, asyncio.TimeoutError):
+                        pass
                 trig = await page.eval(TRIGGER_COMPOSER_JS)
                 if trig not in ("clicked", "already_open"):
                     await asyncio.sleep(0.5)
@@ -708,6 +722,17 @@ class ThreadsAdapter(PlatformAdapter):
             if permalink:
                 raw_response["permalink"] = permalink
 
+            reply_text = str((payload.extra_metadata or {}).get("reply_text") or "").strip()
+            if verified and permalink and reply_text:
+                try:
+                    reply_ok = await self._async_post_reply(str(permalink), reply_text)
+                    raw_response["reply_posted"] = bool(reply_ok)
+                    if not reply_ok:
+                        _LOG.warning("threads_reply_failed: did not confirm for %s", permalink)
+                except Exception as exc:
+                    raw_response["reply_posted"] = False
+                    _LOG.warning("threads_reply_failed: %s", exc)
+
             return PublishResult(
                 platform="threads",
                 success=True,
@@ -716,6 +741,48 @@ class ThreadsAdapter(PlatformAdapter):
                 verified=verified,
                 raw_response=raw_response,
             )
+        finally:
+            try:
+                await page.eval("window.onbeforeunload = null;")
+            except Exception:
+                pass
+            await page.__aexit__(None, None, None)
+
+    async def _async_post_reply(self, post_url: str, reply_text: str) -> bool:
+        """Best-effort Reply #1 on Threads after the main post is verified."""
+        page = await self._open_stealth(post_url)
+        try:
+            await browser.settle_page(page, 4.0)
+            clicked_reply = await page.eval(
+                """(() => {
+                    const replyBtn = document.querySelector('svg[aria-label*="Reply" i]')
+                        ?.closest('div[role="button"], button, a');
+                    if (replyBtn) { replyBtn.click(); return 'clicked'; }
+                    return 'none';
+                })()"""
+            )
+            if clicked_reply != "clicked":
+                return False
+            await asyncio.sleep(1.5)
+            focused = await page.eval(
+                """(() => {
+                    const ed = document.querySelector('div[contenteditable="true"][role="textbox"]')
+                        || document.querySelector('div[contenteditable="true"]');
+                    if (!ed) return 'none';
+                    ed.focus();
+                    ed.click();
+                    return 'focused';
+                })()"""
+            )
+            if focused != "focused":
+                return False
+            await page.send("Input.insertText", text=reply_text)
+            await asyncio.sleep(1.0)
+            sub = json.loads(await page.eval(SUBMIT_POST_JS) or "{}")
+            if sub.get("error"):
+                return False
+            await asyncio.sleep(2.0)
+            return True
         finally:
             try:
                 await page.eval("window.onbeforeunload = null;")

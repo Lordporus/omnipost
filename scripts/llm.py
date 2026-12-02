@@ -266,7 +266,23 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
     if not points:
         raise ValueError("Field 'points' must contain at least one point")
 
-    from scripts.repurpose import format_x, format_bluesky, format_linkedin, format_threads
+    from scripts.repurpose import (
+        build_alt_text,
+        ensure_reply_question,
+        extract_reply_text,
+        format_bluesky,
+        format_linkedin,
+        format_threads,
+        format_x,
+        strip_external_urls,
+    )
+
+    pillar = str(data.get("pillar") or "").strip().lower() or None
+    raw_x = str(data.get("x") or "").strip()
+    raw_li = str(data.get("linkedin") or "").strip()
+    raw_th = str(data.get("threads") or "").strip()
+
+    reply_text = extract_reply_text(data, raw_texts=[raw_x, raw_li, raw_th])
 
     def safe_format(native: Any, formatter: Any) -> str:
         """Keep native copy, or format only when the source can meet minimums."""
@@ -280,13 +296,13 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
             # the pipeline's CopyValidationError requeue path can decide.
             return ""
 
-    text_x = safe_format(data.get("x"), lambda: format_x(headline, points))
+    text_x = safe_format(strip_external_urls(raw_x), lambda: format_x(headline, points, pillar=pillar))
     text_bsky = safe_format(data.get("bluesky"), lambda: format_bluesky(headline, points))
     text_li = safe_format(
-        data.get("linkedin"),
+        strip_external_urls(raw_li),
         lambda: format_linkedin(headline, body, points, takeaway),
     )
-    text_th = safe_format(data.get("threads"), lambda: format_threads(headline, takeaway))
+    text_th = safe_format(raw_th, lambda: format_threads(headline, takeaway, pillar=pillar))
 
     res: dict[str, Any] = {
         "headline": headline,
@@ -305,6 +321,13 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
             "linkedin": text_li,
         },
     }
+    if pillar:
+        res["pillar"] = pillar
+    if data.get("repo_url"):
+        res["repo_url"] = str(data["repo_url"]).strip()
+    if reply_text:
+        res["reply_text"] = reply_text
+    res["alt_text"] = build_alt_text({**data, "headline": headline, "category": category, "points": points})
 
     carousel = data.get("carousel")
     if isinstance(carousel, dict):
@@ -342,17 +365,27 @@ def rhetorical_move_for(
     return RHETORICAL_MOVES[(day + position) % len(RHETORICAL_MOVES)]
 
 
+_PILLAR_BRIEF = {
+    "github_repo": "Pillar focus (github_repo): Shipped open-source repo or tool teardown with real stack details and repo_url in reply_text.",
+    "roi_case_study": "Pillar focus (roi_case_study): Receipts-first ROI case study with concrete before/after latency, cost, or hours-saved numbers.",
+    "prod_fix": "Pillar focus (prod_fix): Production incident fix or debugging autopsy showing exact root cause and verified patch.",
+    "workflow_diagram": "Pillar focus (workflow_diagram): System architecture or workflow diagram breakdown showing how components connect in production.",
+}
+
+
 def build_system_prompt(
     voice_profile: str | None = None,
     rhetorical_move: str | None = None,
     revise_feedback: str | None = None,
     voice_samples: str | None = None,
+    pillar: str | None = None,
 ) -> str:
     """Builds the system prompt: JSON schema, editorial rules, per-platform shape."""
     lines = [
-        "You are OmniPost Content Synthesizer, an authoritative, pragmatic Staff Engineer and Tech Founder.",
-        "You are allergic to corporate PR buzzwords and AI marketing hype. You write with raw, first-person builder conviction.",
-        "Your mission is to transform raw intelligence items (Hacker News, RSS, arXiv, Reddit) into culturally native, high-impact pure-text posts for 4 distinct social networks in one pass.",
+        "You are OmniPost Content Synthesizer, a pragmatic Staff Engineer and hands-on builder.",
+        "You write in a receipts-first builder/gig-seeker style: concrete numbers, real stacks, benchmarks, and production fixes.",
+        "You are allergic to corporate PR buzzwords, abstract academic summaries, and AI marketing hype.",
+        "Your mission is to transform raw intelligence items (Hacker News, RSS, GitHub, Reddit) into culturally native, high-impact posts for 4 distinct social networks in one pass.",
         "",
         "Content Archetypes (Rotate and apply the best fit):",
         "1. The Contrarian Reality Check (30%): Myth-bust AI hype, call out leaky abstractions, explain why multi-agent swarms fail in production.",
@@ -364,24 +397,27 @@ def build_system_prompt(
         "You MUST return ONLY a valid, parseable JSON object without markdown fences, commentary, or extra text.",
         "The JSON object must contain the following keys:",
         "- \"headline\": string (punchy hook under 90 characters)",
-        "- \"body\": string (dense technical breakdown, 300-600 characters)",
+        "- \"body\": string (dense technical breakdown with receipts, 300-600 characters)",
         "- \"points\": list of strings (3-4 high-impact technical takeaways / architecture points)",
         "- \"takeaway\": string (bottom-line conclusion or punchy builder axiom)",
         "- \"category\": string (e.g. \"AI ARCHITECTURE\", \"TECH INSIGHT\", \"AI UPDATE\")",
         "- \"hashtags\": object — {\"linkedin\": [3-5 strings], \"bluesky\": [2-3 strings]}.",
-        "  Entity-specific only (a product, repo, paper, or company named in the item).",
+        "  Entity-specific only (a product, repo, paper, or company named in the item) plus #BuildInPublic / #OpenSource on Bluesky.",
         "  No generic tags such as #AI, #Tech, #Innovation.",
-        "- \"x\": string",
+        "- \"x\": string (NO external http:// or https:// URLs in main text)",
         "- \"bluesky\": string",
         "- \"threads\": string",
-        "- \"linkedin\": string",
+        "- \"linkedin\": string (NO external http:// or https:// URLs in main text)",
+        "- \"reply_text\": string (optional Reply #1 / First Comment holding the repo_url or source URL, e.g. \"Repo: https://github.com/...\")",
+        "- \"alt_text\": string (concise, descriptive alt text for the attached visual card)",
         "- \"carousel\": object — Multi-slide breakdown (fallback metadata):",
         "    \"title\": string (framework title),",
         "    \"slides\": list of 4 objects [{\"header\": string, \"body\": string}]",
         "",
         "Editorial rules (apply to every platform):",
-        "- STRICT BAN: Never write like an academic paper abstract or cite paper IDs (e.g. 'Paper 2611.xxx proves...', 'Recent findings in agentic training...', 'policy lacks interface competence', '#ArXiv'). Translate every insight into plain, punchy builder English.",
+        "- STRICT BAN: Never write like an academic paper abstract or cite paper IDs (e.g. 'Paper 2611.xxx proves...', 'Recent findings in agentic training...', 'policy lacks interface competence', '#ArXiv'). Translate every insight into plain, punchy builder English with concrete receipts.",
         "- Write as one practitioner talking to another, not as a brand, PR, or news aggregator.",
+        "- STRICT BAN: Never put external http:// or https:// URLs in the main post text on X or LinkedIn. Put any repo_url or source URL in \"reply_text\" instead.",
         "- STRICT BAN: Absolutely NO bullet points (•, -, *, ▸) or numbered lists (1, 2, 3) in any platform copy. Write in natural paragraphs separated by blank lines (\\n\\n).",
         "- STRICT BAN: Do not end sentences with dangling ellipses (...). Complete every sentence with full punctuation.",
         "- Default post shape: 3-beat rhythm separated by blank lines (\\n\\n): (1) a technical tension or paradox, (2) a real, named entity such as a post-mortem, repo, paper, or product, (3) a definitive engineering axiom. No greeting, no preamble, no generic closer.",
@@ -389,10 +425,10 @@ def build_system_prompt(
         "- Include at least one concrete token: a number, version string, URL, or proper noun.",
         "- Never use: delve, game-changer, leverage, unlock, tapestry, testament,",
         "  \"in today's fast-paced\", \"it's not just X, it's Y\", revolutionize, seamless, robust.",
-        "- No hashtags on X or Threads. On LinkedIn, place 3 entity-specific hashtags at the very bottom. On Bluesky, optional 2 tags at the bottom.",
+        "- No hashtags on X or Threads. On LinkedIn, place 3 entity-specific hashtags at the very bottom. On Bluesky, include 2 practical tags like #BuildInPublic #OpenSource at the bottom.",
         "- No emoji.",
         "- At most one em-dash, plus one more per 150 characters.",
-        "- Do not end with a question. Do not ask for likes, replies, follows, saves, or shares.",
+        "- On LinkedIn and Bluesky: Do not end with a question. Do not ask for likes, replies, follows, saves, or shares.",
         "- No abstract three-item lists (X, Y, and Z) where all three are buzzwords.",
         "- Do not reuse the same rhetorical skeleton across posts.",
         "- Never echo raw feed or paper metadata (e.g. 'arXiv:', 'Announce Type:', 'Abstract:', 'Article URL:').",
@@ -400,11 +436,14 @@ def build_system_prompt(
         "- Never end with a dangling conjunction (e.g. 'and...', 'with...').",
         "",
         "Per-platform shape (the range is enforced by the publisher; text outside it is rejected):",
-        f"- \"x\": string — X post ({LIMITS['x']['min']}-{LIMITS['x']['max']} characters). 2-3 short beats separated by a blank line (\\n\\n). Zero hashtags. Zero bullets.",
-        f"- \"bluesky\": string — Bluesky post ({LIMITS['bluesky']['min']}-{LIMITS['bluesky']['max']} characters). 2-3 beats separated by a blank line. Zero bullets.",
-        f"- \"threads\": string — Meta Threads post ({LIMITS['threads']['min']}-{LIMITS['threads']['max']} characters). Conversational first-person builder observation with blank line pacing. Zero bullets. No closing question.",
-        f"- \"linkedin\": string — LinkedIn post ({TARGETS['linkedin'][0]}-{TARGETS['linkedin'][1]} characters). Practitioner breakdown. Generous whitespace between beats (\\n\\n). Zero bullets. End with 3 targeted hashtags.",
+        f"- \"x\": string — X post ({LIMITS['x']['min']}-{LIMITS['x']['max']} characters). 2-3 short beats separated by a blank line (\\n\\n). Zero hashtags. Zero bullets. Zero external URLs. End with one specific, open-ended technical reply question for practitioners (never generic bait like 'thoughts?' or 'agree?').",
+        f"- \"bluesky\": string — Bluesky post ({LIMITS['bluesky']['min']}-{LIMITS['bluesky']['max']} characters), aim for 200-295 characters. Practical #BuildInPublic / #OpenSource builder update in 2-3 beats separated by a blank line. Zero bullets.",
+        f"- \"threads\": string — Meta Threads post ({LIMITS['threads']['min']}-{LIMITS['threads']['max']} characters). Conversational first-person builder observation with blank line pacing. Zero bullets. End with one specific, open-ended technical reply question for builders (never generic bait).",
+        f"- \"linkedin\": string — LinkedIn post ({TARGETS['linkedin'][0]}-{TARGETS['linkedin'][1]} characters), or 700-1,200 characters for concise story/teardown copy. Receipts-first story/teardown copy with concrete numbers and real stack details. Generous whitespace between beats (\\n\\n). Zero bullets. Zero external URLs. Include a swipe CTA when a carousel is attached. End with 3 targeted hashtags.",
     ]
+
+    if pillar in _PILLAR_BRIEF:
+        lines.append(f"- {_PILLAR_BRIEF[pillar]}")
 
     if rhetorical_move in _MOVE_BRIEF:
         lines.append(f"- Opening move for this post: {rhetorical_move}. {_MOVE_BRIEF[rhetorical_move]}")
@@ -695,6 +734,7 @@ def generate_topic_with_llm(
     model: str | None = None,
     timeout: float = DEFAULT_TIMEOUT,
     cfg: dict[str, Any] | None = None,
+    pillar: str | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Synthesize swipe intelligence into a structured topic dictionary.
 
@@ -723,6 +763,7 @@ def generate_topic_with_llm(
         rhetorical_move=rhetorical_move,
         revise_feedback=revise_feedback,
         voice_samples=voice_samples,
+        pillar=pillar,
     )
     user_prompt = build_user_prompt(items=items, kind=kind)
 

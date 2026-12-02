@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +17,62 @@ try:  # package import (tests, pipeline)
     from scripts.errors import DuplicateTopic, NoRelevantTopic, TopicRejected
     from scripts.platform_limits import truncate_words
     from scripts.relevance import score_candidates, score_item
+    from scripts.repurpose import (
+        build_alt_text,
+        ensure_reply_question,
+        extract_reply_text,
+        strip_external_urls,
+    )
 except ImportError:  # direct script execution
     from errors import DuplicateTopic, NoRelevantTopic, TopicRejected
     from platform_limits import truncate_words
     from relevance import score_candidates, score_item
+    from repurpose import (
+        build_alt_text,
+        ensure_reply_question,
+        extract_reply_text,
+        strip_external_urls,
+    )
 
 ROOT = Path(__file__).resolve().parent.parent
+
+PILLAR_KEYS: tuple[str, ...] = (
+    "github_repo",
+    "roi_case_study",
+    "prod_fix",
+    "workflow_diagram",
+)
+
+
+def pillar_for_slot(slot: str | None = None, date_str: str | None = None) -> str:
+    """Map a schedule slot (and date for parity) to one of the 4 content pillars.
+
+    - 13:00 -> "github_repo"
+    - 17:00 -> alternates "roi_case_study" / "prod_fix" by day-of-year parity
+    - 21:30 -> "workflow_diagram"
+    """
+    normalized = str(slot or "").strip()
+    try:
+        day_of_year = date.fromisoformat(str(date_str)).timetuple().tm_yday
+    except (TypeError, ValueError):
+        day_of_year = date.today().timetuple().tm_yday
+
+    if normalized == "13:00":
+        return "github_repo"
+    if normalized == "17:00":
+        return "roi_case_study" if day_of_year % 2 == 0 else "prod_fix"
+    if normalized == "21:30":
+        return "workflow_diagram"
+
+    try:
+        hour = int(normalized.split(":")[0])
+    except (ValueError, IndexError):
+        return "github_repo"
+    if hour < 15:
+        return "github_repo"
+    if hour < 20:
+        return "roi_case_study" if day_of_year % 2 == 0 else "prod_fix"
+    return "workflow_diagram"
 
 
 def _clean_point(text: str) -> str:
@@ -237,7 +288,12 @@ def _validate_summary(item: dict[str, Any], title: str, summary: str) -> str:
     return clean
 
 
-def generate_heuristic_topic(kind: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+def generate_heuristic_topic(
+    kind: str,
+    items: list[dict[str, Any]],
+    slot: str | None = None,
+    date_str: str | None = None,
+) -> dict[str, Any]:
     """Generates a structured topic dictionary deterministically without LLM API calls."""
     if not items:
         raise NoRelevantTopic("no_items")
@@ -245,43 +301,48 @@ def generate_heuristic_topic(kind: str, items: list[dict[str, Any]]) -> dict[str
     # Sort items by score/relevance
     sorted_items = sorted(items, key=lambda x: int(x.get("score") or 0), reverse=True)
     top_item = sorted_items[0]
-    title = str(top_item.get("title") or "Engineering Update").strip()
+    title = strip_external_urls(str(top_item.get("title") or "Engineering Update").strip())
     summary = _validate_summary(top_item, title, _summary_for_item(top_item))
     points = extract_key_takeaways(summary, exclude_title=title, item=top_item)
 
+    pillar = str(top_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
+    repo_url = str(top_item.get("repo_url") or top_item.get("url") or "").strip()
+    reply_text = extract_reply_text({"repo_url": repo_url, "url": top_item.get("url")})
+
     category = "AI UPDATE" if kind == "ai_update" else "TECH INSIGHT"
-    # LinkedIn targets 1,300-1,800 chars, so keep the whole source summary as
-    # the body. Word-boundary cut: never a half-word at the end.
-    body = _close_tail(truncate_words(summary, 800, "linkedin"))
-    takeaway = points[-1]
+    # LinkedIn targets 700-1,200 char story/teardown copy, keeping source receipts intact.
+    body = _close_tail(strip_external_urls(truncate_words(summary, 800, "linkedin")))
+    takeaway = strip_external_urls(points[-1])
 
     # Craft 4 platform-native archetypes in 3-beat natural paragraphs (no bullets)
     from scripts.platform_limits import LIMITS
 
-    p0 = points[0] if points else ""
-    p1 = points[1] if len(points) > 1 else ""
+    p0 = strip_external_urls(points[0]) if points else ""
+    p1 = strip_external_urls(points[1]) if len(points) > 1 else ""
 
-    # X: <= 275 chars, 3-beat blank-line narrative, zero hashtags, zero bullets
-    x_beats = [b for b in (title, p0, takeaway) if b]
+    # X: <= 275 chars, 3-beat blank-line narrative, zero hashtags, zero bullets, no external URLs, open-ended reply question
+    x_beats = [b for b in (title, p0) if b]
     x_text = truncate_words("\n\n".join(x_beats), LIMITS["x"]["max"], "x", ellipsis="")
+    x_text = ensure_reply_question(x_text, "x", pillar=pillar)
 
-    # Bluesky: <= 295 chars, clean tech take
+    # Bluesky: 200-295 chars, practical #BuildInPublic / #OpenSource style
     bsky_beats = [b for b in (title, p0, takeaway) if b]
     bluesky_text = truncate_words("\n\n".join(bsky_beats), LIMITS["bluesky"]["max"], "bluesky", ellipsis="")
 
-    # Threads: <= 480 chars conversational take
+    # Threads: <= 480 chars conversational take ending with an open-ended reply question
     th_beats = [b for b in (title, body or p0, takeaway or p1) if b]
     threads_text = truncate_words("\n\n".join(th_beats), LIMITS["threads"]["max"], "threads", ellipsis="")
+    threads_text = ensure_reply_question(threads_text, "threads", pillar=pillar)
 
-    # LinkedIn: <= 2500 chars, narrative structure with tags
+    # LinkedIn: 700-1,200 char receipts-first teardown structure with tags, zero external URLs
     li_beats = [
-        f"{title}: production architecture and tradeoffs",
+        f"{title}: production receipts and tradeoffs",
         body,
         f"In production environments:\n\n{p0}" if p0 else "",
         f"The takeaway: {takeaway}" if takeaway else "",
         "#AIArchitecture #SystemDesign #SoftwareEngineering",
     ]
-    linkedin_text = truncate_words("\n\n".join(b for b in li_beats if b), LIMITS["linkedin"]["max"], "linkedin", ellipsis="")
+    linkedin_text = truncate_words("\n\n".join(b for b in li_beats if b), 1200, "linkedin", ellipsis="")
 
     carousel = {
         "title": title[:70],
@@ -319,6 +380,7 @@ def generate_heuristic_topic(kind: str, items: list[dict[str, Any]]) -> dict[str
         "points": points,
         "takeaway": takeaway,
         "category": category,
+        "pillar": pillar,
         "x": x_text,
         "bluesky": bluesky_text,
         "threads": threads_text,
@@ -331,6 +393,11 @@ def generate_heuristic_topic(kind: str, items: list[dict[str, Any]]) -> dict[str
             "linkedin": linkedin_text,
         },
     }
+    if repo_url:
+        topic_dict["repo_url"] = repo_url
+    if reply_text:
+        topic_dict["reply_text"] = reply_text
+    topic_dict["alt_text"] = build_alt_text(topic_dict)
     topic_dict["card_count"] = determine_card_count(topic_dict)
     return topic_dict
 
@@ -421,6 +488,8 @@ def generate_topic_from_items(
     voice_profile: str | None = None,
     rhetorical_move: str | None = None,
     revise_feedback: str | None = None,
+    slot: str | None = None,
+    date_str: str | None = None,
 ) -> dict[str, Any]:
     """Generate a structured topic from the highest-scoring relevant item.
 
@@ -444,6 +513,8 @@ def generate_topic_from_items(
         raise NoRelevantTopic(f"no_relevant_items: {details}")
 
     source_item = accepted[0][0]
+    pillar = str(source_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
+    repo_url = str(source_item.get("repo_url") or source_item.get("url") or "").strip()
 
     if use_llm:
         try:
@@ -455,16 +526,27 @@ def generate_topic_from_items(
                 voice_profile=voice_profile,
                 rhetorical_move=rhetorical_move,
                 revise_feedback=revise_feedback,
+                pillar=pillar,
             )
         except Exception:
             ok, topic = False, None
 
         if ok and isinstance(topic, dict):
             _sanitize_takeaway(topic)
+            if not topic.get("pillar"):
+                topic["pillar"] = pillar
+            if repo_url and not topic.get("repo_url"):
+                topic["repo_url"] = repo_url
+            if not topic.get("reply_text"):
+                reply = extract_reply_text({"repo_url": topic.get("repo_url"), "url": source_item.get("url")})
+                if reply:
+                    topic["reply_text"] = reply
+            if not topic.get("alt_text"):
+                topic["alt_text"] = build_alt_text(topic)
             if _topic_is_relevant(topic, voice_profile):
                 return _ensure_carousel_integrity(topic, kind)
 
-    topic = generate_heuristic_topic(kind, [source_item])
+    topic = generate_heuristic_topic(kind, [source_item], slot=slot, date_str=date_str)
     _sanitize_takeaway(topic)
     if not _topic_is_relevant(topic, voice_profile):
         raise TopicRejected("off_topic_topic", source_item)

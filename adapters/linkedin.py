@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -37,6 +38,7 @@ except ImportError:  # direct script execution
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE_PATH = ROOT / "state.json"
+_LOG = logging.getLogger(__name__)
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -965,14 +967,75 @@ class LinkedInAdapter(PlatformAdapter):
             if not verified:
                 verified = await self._async_verify(None, payload.text)
 
+            raw_response: dict[str, Any] = {"submitted": True, "toast_url": toast_url}
+            reply_text = str((payload.extra_metadata or {}).get("reply_text") or "").strip()
+            if verified and toast_url and reply_text:
+                try:
+                    comment_ok = await self._async_post_first_comment(str(toast_url), reply_text)
+                    raw_response["reply_posted"] = bool(comment_ok)
+                    if not comment_ok:
+                        _LOG.warning("linkedin_first_comment_failed: did not confirm for %s", toast_url)
+                except Exception as exc:
+                    raw_response["reply_posted"] = False
+                    _LOG.warning("linkedin_first_comment_failed: %s", exc)
+
             return PublishResult(
                 platform="linkedin",
                 success=True,
                 post_id=post_id,
                 url=toast_url,
                 verified=verified,
-                raw_response={"submitted": True, "toast_url": toast_url},
+                raw_response=raw_response,
             )
+        finally:
+            await page.__aexit__(None, None, None)
+
+    async def _async_post_first_comment(self, activity_url: str, comment_text: str) -> bool:
+        """Best-effort First Comment on LinkedIn after the main post is verified."""
+        page = await self._open_stealth(activity_url)
+        try:
+            await browser.settle_page(page, 4.0)
+            focused = await page.eval(
+                """(() => {
+                    const commentBtn = [...document.querySelectorAll('button')]
+                        .find(b => /comment/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')));
+                    if (commentBtn) commentBtn.click();
+                    const ed = document.querySelector('.comments-comment-box__form div[contenteditable="true"]')
+                        || document.querySelector('div[role="textbox"][aria-label*="comment" i]')
+                        || document.querySelector('div.ql-editor[contenteditable="true"]');
+                    if (ed) { ed.focus(); ed.click(); return 'focused'; }
+                    return commentBtn ? 'clicked_comment' : 'none';
+                })()"""
+            )
+            if focused == "clicked_comment":
+                await asyncio.sleep(1.5)
+                focused = await page.eval(
+                    """(() => {
+                        const ed = document.querySelector('.comments-comment-box__form div[contenteditable="true"]')
+                            || document.querySelector('div[role="textbox"][aria-label*="comment" i]')
+                            || document.querySelector('div.ql-editor[contenteditable="true"]');
+                        if (ed) { ed.focus(); ed.click(); return 'focused'; }
+                        return 'none';
+                    })()"""
+                )
+            if focused != "focused":
+                return False
+            await page.send("Input.insertText", text=comment_text)
+            await asyncio.sleep(1.0)
+            submitted = await page.eval(
+                """(() => {
+                    const btn = document.querySelector('button.comments-comment-box__submit-button')
+                        || [...document.querySelectorAll('.comments-comment-box__form button, button')]
+                            .find(b => /^(comment|post)$/i.test((b.innerText || '').trim()));
+                    if (!btn || btn.disabled) return false;
+                    btn.click();
+                    return true;
+                })()"""
+            )
+            if not submitted:
+                return False
+            await asyncio.sleep(2.0)
+            return True
         finally:
             await page.__aexit__(None, None, None)
 

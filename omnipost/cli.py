@@ -28,6 +28,37 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 
+def _resolve_slot_pillars(cfg: dict[str, Any], slot: str | None) -> list[str]:
+    """Return configured pillar key(s) for the given slot."""
+    if not slot:
+        return []
+    rotation = cfg.get("pillar_rotation")
+    if not isinstance(rotation, dict):
+        return []
+    val = rotation.get(slot)
+    if isinstance(val, list):
+        return [str(v).strip() for v in val if str(v).strip()]
+    if isinstance(val, str) and val.strip():
+        return [val.strip()]
+    return []
+
+
+def _select_pillar_candidates(
+    swipe_items: list[dict[str, Any]],
+    target_pillars: list[str],
+) -> list[dict[str, Any]]:
+    """Filter swipe items to those matching target_pillars, falling back gracefully."""
+    if not target_pillars or not swipe_items:
+        return swipe_items
+    matched = [
+        item
+        for item in swipe_items
+        if str(item.get("pillar") or "").strip() in target_pillars
+        or ("github_repo" in target_pillars and bool(item.get("repo_url")))
+    ]
+    return matched if matched else swipe_items
+
+
 def _cmd_post(args: argparse.Namespace) -> int:
     """Execute the flagship post workflow."""
     from scripts import due, generate, llm, publish_now, repurpose, settings, validator
@@ -69,11 +100,14 @@ def _cmd_post(args: argparse.Namespace) -> int:
 
     print("[2/4] Sourcing intelligence & selecting high-friction topic...")
     topic_data: dict[str, Any] | None = None
+    selected_item: dict[str, Any] | None = None
+    target_pillars = _resolve_slot_pillars(cfg, getattr(args, "slot", None))
     voice_profile = llm.load_voice_profile()
 
     if args.topic:
         print(f"  -> Using custom topic input: {args.topic[:80]}...")
         topic_title = args.topic.strip()
+        is_github = "github.com/" in topic_title.lower()
         custom_item = {
             "title": topic_title[:120],
             "source": "custom_user_topic",
@@ -85,6 +119,10 @@ def _cmd_post(args: argparse.Namespace) -> int:
                 "that actually work in high-scale production environments."
             ),
         }
+        if is_github:
+            custom_item["repo_url"] = topic_title
+            custom_item["pillar"] = "github_repo"
+        selected_item = custom_item
         ok, res = llm.generate_topic_with_llm(
             items=[custom_item],
             kind="tech_insight",
@@ -145,14 +183,21 @@ def _cmd_post(args: argparse.Namespace) -> int:
             }
             swipe_items = [fallback_seed]
 
-        print(f"  -> {len(swipe_items)} intelligence candidates evaluated.")
+        candidate_items = _select_pillar_candidates(swipe_items, target_pillars)
+        print(f"  -> {len(candidate_items)}/{len(swipe_items)} intelligence candidates evaluated (pillars={target_pillars or 'any'}).")
         # Pick best item passing viral friction score
         topic_data = generate.generate_topic_from_items(
             kind="tech_insight",
-            items=swipe_items,
+            items=candidate_items,
             use_llm=True,
             voice_profile=voice_profile,
         )
+        if isinstance(topic_data, dict):
+            src_url = str(topic_data.get("source_url") or topic_data.get("url") or "").strip()
+            selected_item = next(
+                (it for it in candidate_items if src_url and str(it.get("url") or "").strip() == src_url),
+                candidate_items[0] if candidate_items else None,
+            )
 
     if not topic_data:
         print("[FAIL] Failed to generate structured topic data.")
@@ -216,6 +261,86 @@ def _cmd_post(args: argparse.Namespace) -> int:
             "threads": {"enabled": True, "text": threads_copy, "media": [], "media_type": "image"},
         },
     }
+
+    # Resolve pillar & repo_url for visual asset routing and reply_text/alt_text
+    active_pillar = str(
+        topic_data.get("pillar")
+        or (selected_item.get("pillar") if selected_item else "")
+        or (target_pillars[0] if target_pillars else "")
+    ).strip()
+    repo_url = str(
+        topic_data.get("repo_url")
+        or (selected_item.get("repo_url") if selected_item else "")
+        or ""
+    ).strip()
+
+    media_cfg = cfg.get("media") if isinstance(cfg.get("media"), dict) else {}
+    linkedin_media_mode = str(media_cfg.get("linkedin") or "none").strip().lower()
+    infocard_platforms = [
+        str(p).strip().lower()
+        for p in (media_cfg.get("infocard_platforms") or ["x", "threads", "bluesky"])
+    ]
+    author_handle = f"@{cfg.get('handle', 'Lordporus')} • OmniPost"
+    slot_tag = (args.slot or "manual").replace(":", "")
+    alt_text = f"{headline} — {takeaway or body[:140]}".strip(" —")[:300]
+
+    shot_path: Path | None = None
+    if active_pillar == "github_repo" and repo_url and not args.dry_run:
+        try:
+            from scripts.github_capture import capture_repo_screenshot
+            shot_path = capture_repo_screenshot(repo_url)
+        except Exception as exc:
+            print(f"  -> [WARN] GitHub screenshot capture failed ({exc}); falling back to infocard.")
+            shot_path = None
+
+    if shot_path is not None:
+        shot_targets = ["x", "threads", "bluesky"]
+        if linkedin_media_mode != "carousel":
+            shot_targets.append("linkedin")
+        for plat in shot_targets:
+            draft_payload["platforms"][plat]["media"] = [str(shot_path)]
+    else:
+        try:
+            from render.infocard import create_infocard
+            infocard_body = "\n".join(f"• {p}" for p in points[:3]) if points else body[:280]
+            infocard_out = ROOT / "scratch" / "infocards" / f"card_{today}_{slot_tag}.png"
+            card_path = create_infocard(
+                title=headline,
+                body=infocard_body,
+                tag=category,
+                author=author_handle,
+                output_path=infocard_out,
+            )
+            for plat in infocard_platforms:
+                if plat in draft_payload["platforms"]:
+                    draft_payload["platforms"][plat]["media"] = [str(card_path)]
+        except Exception as exc:
+            print(f"  -> [WARN] Infocard generation skipped ({exc}).")
+
+    if linkedin_media_mode == "carousel":
+        try:
+            from render.carousel import create_carousel_pdf, generate_standard_slides
+            slides = generate_standard_slides(topic_data=topic_data, author=author_handle)
+            carousel_out = ROOT / "scratch" / "carousels" / f"carousel_{today}_{slot_tag}.pdf"
+            pdf_path = create_carousel_pdf(
+                slides=slides,
+                title=headline,
+                tag=category,
+                author=author_handle,
+                output_path=carousel_out,
+            )
+            draft_payload["platforms"]["linkedin"]["media"] = [str(pdf_path)]
+            draft_payload["platforms"]["linkedin"]["media_type"] = "carousel"
+            draft_payload["platforms"]["linkedin"]["document_title"] = headline[:80]
+        except Exception as exc:
+            print(f"  -> [WARN] LinkedIn carousel PDF generation skipped ({exc}).")
+
+    if repo_url:
+        for plat in ("x", "linkedin", "threads"):
+            draft_payload["platforms"][plat]["reply_text"] = f"Repo: {repo_url}"
+
+    if draft_payload["platforms"]["bluesky"]["media"]:
+        draft_payload["platforms"]["bluesky"]["alt_text"] = alt_text
 
     # Save to active draft file
     draft_file = ROOT / "drafts" / f"{today}_live.json"

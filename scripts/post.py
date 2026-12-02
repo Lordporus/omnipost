@@ -544,11 +544,27 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
         # lands in the feed's inline composer, which then reads back as an empty
         # modal and fails the preview count.
         ready = "no-dialog"
-        for _ in range(20):
+        for _ in range(30):
             ready = await page.eval(COMPOSE_READY_JS)
             if ready == "ready":
                 break
             await asyncio.sleep(0.5)
+        if ready != "ready":
+            # Cold browser loads can drop the /compose/post modal on first mount;
+            # click the side-nav compose trigger or re-navigate once before failing.
+            await page.eval(
+                "document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]')?.click()"
+            )
+            await asyncio.sleep(1.0)
+            ready = await page.eval(COMPOSE_READY_JS)
+            if ready != "ready":
+                await page.send("Page.navigate", url="https://x.com/compose/post")
+                await browser.settle_page(page, settle)
+                for _ in range(20):
+                    ready = await page.eval(COMPOSE_READY_JS)
+                    if ready == "ready":
+                        break
+                    await asyncio.sleep(0.5)
         if ready != "ready":
             return {"error": f"X compose dialog not ready: {ready}",
                     "url": await page.eval("location.href")}
