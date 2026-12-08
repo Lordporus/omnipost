@@ -569,6 +569,10 @@ class ThreadsAdapter(PlatformAdapter):
                         await browser.settle_page(page, 6.0)
                     except (CDPError, OSError, asyncio.TimeoutError):
                         pass
+                try:
+                    await page.send("Page.bringToFront")
+                except Exception:
+                    pass
                 trig = await page.eval(TRIGGER_COMPOSER_JS)
                 if trig not in ("clicked", "already_open"):
                     await asyncio.sleep(0.5)

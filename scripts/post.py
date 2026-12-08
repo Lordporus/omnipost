@@ -582,13 +582,21 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
                 pass
             await page.send("Page.navigate", url="https://x.com/home")
             await browser.settle_page(page, settle)
-            await page.eval(
-                "document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]')?.click()"
-            )
+            for _ in range(15):
+                clicked = await page.eval(
+                    "(() => { const b = document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]'); if (b) { b.click(); return true; } return false; })()"
+                )
+                if clicked:
+                    break
+                await asyncio.sleep(0.5)
             for _ in range(24):
                 ready = await page.eval(COMPOSE_READY_JS)
                 if ready == "ready":
                     break
+                if ready == "no-dialog":
+                    await page.eval(
+                        "document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]')?.click()"
+                    )
                 await asyncio.sleep(0.5)
         if ready != "ready":
             try:

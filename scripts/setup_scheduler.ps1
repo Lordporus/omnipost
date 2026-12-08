@@ -14,12 +14,13 @@ if (-not (Test-Path $PythonWExe)) {
 }
 
 $RootPath = (Get-Item $PSScriptRoot).Parent.FullName
-$PipelineScript = Join-Path $RootPath "scripts\pipeline.py"
-$OmnipostScript = Join-Path $RootPath "omnipost.py"
+$OmnipostMarker = Join-Path $RootPath "omnipost.py"
+$WorkDir = if (Test-Path $OmnipostMarker) { $RootPath } else { Join-Path $env:USERPROFILE ".omnipost" }
+if (-not (Test-Path $WorkDir)) { New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null }
 
 Write-Host "Configuring OmniPost Silent Scheduled Tasks..." -ForegroundColor Cyan
 Write-Host "PythonW: $PythonWExe"
-Write-Host "Root:    $RootPath"
+Write-Host "WorkDir: $WorkDir"
 
 # Explicit settings: silent execution, never wake laptop, skip missed slots when off/sleeping
 $TaskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -27,7 +28,7 @@ $TaskSettings.WakeToRun = $false
 $TaskSettings.StartWhenAvailable = $false
 
 # 1. Daily Pipeline Task (Runs daily at 11:00 AM)
-$DailyAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument "`"$PipelineScript`"" -WorkingDirectory $RootPath
+$DailyAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument "-m scripts.pipeline" -WorkingDirectory $WorkDir
 $DailyTrigger = New-ScheduledTaskTrigger -Daily -At "11:00"
 Register-ScheduledTask -TaskName "OmniPost-DailyPipeline" -Action $DailyAction -Trigger $DailyTrigger -Settings $TaskSettings -Description "Silently harvests and prepares daily multi-platform content for OmniPost" -Force
 
@@ -36,7 +37,7 @@ $Slots = @("13:00", "17:00", "21:30")
 foreach ($Slot in $Slots) {
     $SlotTag = $Slot.Replace(":", "")
     $TaskName = "OmniPost-Slot-$SlotTag"
-    $SlotAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument "`"$OmnipostScript`" post --slot $Slot" -WorkingDirectory $RootPath
+    $SlotAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument "-m omnipost.cli post --slot $Slot" -WorkingDirectory $WorkDir
     $SlotTrigger = New-ScheduledTaskTrigger -Daily -At $Slot
     Register-ScheduledTask -TaskName $TaskName -Action $SlotAction -Trigger $SlotTrigger -Settings $TaskSettings -Description "Silently executes OmniPost $Slot slot across X, Bluesky, LinkedIn, and Threads" -Force
 }

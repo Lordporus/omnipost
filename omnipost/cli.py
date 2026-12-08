@@ -441,8 +441,31 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     if system == "windows":
         ps1 = ROOT / "scripts" / "setup_scheduler.ps1"
         if install:
+            if ps1.exists():
+                res = subprocess.run(
+                    ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+                    check=False,
+                )
+                return res.returncode
+            from scripts import settings as _settings
+            py_exe = Path(sys.executable)
+            pyw_exe = py_exe.with_name("pythonw.exe")
+            exec_exe = str(pyw_exe if pyw_exe.exists() else py_exe)
+            work_dir = _settings.resolve_paths()["root"]
+            work_dir.mkdir(parents=True, exist_ok=True)
+            ps_cmd = (
+                f"$S = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
+                f"$S.WakeToRun = $false; $S.StartWhenAvailable = $false; "
+                f"$DA = New-ScheduledTaskAction -Execute '{exec_exe}' -Argument '-m scripts.pipeline' -WorkingDirectory '{work_dir}'; "
+                f"Register-ScheduledTask -TaskName 'OmniPost-DailyPipeline' -Action $DA -Trigger (New-ScheduledTaskTrigger -Daily -At '11:00') -Settings $S -Force | Out-Null; "
+                f"foreach ($Slot in @('13:00','17:00','21:30')) {{ "
+                f"$Tag = $Slot.Replace(':',''); "
+                f"$SA = New-ScheduledTaskAction -Execute '{exec_exe}' -Argument \"-m omnipost.cli post --slot $Slot\" -WorkingDirectory '{work_dir}'; "
+                f"Register-ScheduledTask -TaskName \"OmniPost-Slot-$Tag\" -Action $SA -Trigger (New-ScheduledTaskTrigger -Daily -At $Slot) -Settings $S -Force | Out-Null }}; "
+                f"Write-Host 'Silent scheduled tasks registered successfully!'"
+            )
             res = subprocess.run(
-                ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
                 check=False,
             )
             return res.returncode

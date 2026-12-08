@@ -3,9 +3,19 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from adapters.base import PublishPayload
 from adapters.linkedin import LinkedInAdapter
 from adapters.x import XAdapter
+
+
+@pytest.fixture(autouse=True)
+def _isolate_state_and_home(tmp_path, monkeypatch):
+    """Ensure dual-mode adapter tests never write to the user's live state.json."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("OMNIPOST_PROFILE", "test_dual_mode")
 
 
 def test_x_uses_official_api_when_bearer_token_set(monkeypatch):
