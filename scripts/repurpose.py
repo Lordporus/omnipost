@@ -233,6 +233,10 @@ def with_hashtags(platform: str, text: str, tags: list[str]) -> str:
     clean = normalise_hashtags(tags, platform)
     if not clean:
         return text
+    existing_lower = text.lower()
+    clean = [t for t in clean if t.lower() not in existing_lower]
+    if not clean:
+        return text
     block = " ".join(clean)
     separator = "\n\n"
     budget = LIMITS[platform]["max"] - count_for(platform, separator + block)

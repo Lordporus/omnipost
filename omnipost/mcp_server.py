@@ -122,7 +122,7 @@ def _tool_draft_post(args: dict[str, Any]) -> dict[str, Any]:
     topic_input = str(args.get("topic") or "").strip()
     if not topic_input:
         raise ValueError("topic is required")
-    from scripts import generate, platform_limits, repurpose
+    from scripts import generate, platform_limits, repurpose, validator
     item = {
         "title": topic_input[:120],
         "source": "mcp_draft",
@@ -143,11 +143,24 @@ def _tool_draft_post(args: dict[str, Any]) -> dict[str, Any]:
     scores = {}
     for plat, pdata in poly.items():
         if isinstance(pdata, dict) and pdata.get("text"):
+            h_score, h_issues = validator.score_humanity(pdata["text"], platform=plat)
             try:
                 platform_limits.validate(plat, pdata["text"])
-                scores[plat] = {"valid": True, "reason": "ok", "text": pdata["text"]}
+                scores[plat] = {
+                    "valid": True,
+                    "reason": "ok",
+                    "humanity_score": h_score,
+                    "humanity_issues": h_issues,
+                    "text": pdata["text"],
+                }
             except Exception as exc:
-                scores[plat] = {"valid": False, "reason": str(exc), "text": pdata["text"]}
+                scores[plat] = {
+                    "valid": False,
+                    "reason": str(exc),
+                    "humanity_score": h_score,
+                    "humanity_issues": h_issues,
+                    "text": pdata["text"],
+                }
     return {"headline": topic_data.get("headline"), "platforms": scores}
 
 
@@ -219,14 +232,30 @@ def _tool_publish_post(args: dict[str, Any]) -> dict[str, Any]:
                 all_ok = False
         return {"ok": all_ok, "dry_run": False, "exit_code": 0 if all_ok else 1, "results": results}
 
-    code = publish_now.main_with_args(
-        text=args.get("text"),
-        draft=args.get("draft"),
-        platforms=plats_str,
-        dry_run=dry_run,
-        allow_text_only=True,
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        code = publish_now.main_with_args(
+            text=args.get("text"),
+            draft=args.get("draft"),
+            platforms=plats_str,
+            dry_run=dry_run,
+            allow_text_only=True,
+        )
+    out = buf.getvalue().strip()
+    diagnostics = [line.strip() for line in out.splitlines() if line.strip()]
+    has_failure_diag = any(
+        "Ready to post: False" in line or "Session: FAIL" in line or "Fits limit: False" in line
+        for line in diagnostics
     )
-    return {"ok": code == 0, "dry_run": dry_run, "exit_code": code}
+    ready = (code == 0) and not has_failure_diag
+    return {
+        "ok": code == 0,
+        "ready": ready,
+        "dry_run": dry_run,
+        "exit_code": code,
+        "diagnostics": diagnostics,
+    }
 
 
 def _tool_get_analytics(args: dict[str, Any]) -> dict[str, Any]:

@@ -222,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
     if blocked:
         print(f"{blocked} blocking item(s). Fix those, then re-run this.")
     else:
-        print("All systems ready. Next: run 'omnipost post' (or 'python omnipost.py post --dry-run').")
+        print("All systems ready. Next: run 'omnipost post --dry-run' (or 'python -m omnipost.cli post --dry-run').")
     if not a.live:
         print("(network and browser were not tested - re-run with --live)")
 
