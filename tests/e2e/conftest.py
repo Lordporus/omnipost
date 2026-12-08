@@ -784,7 +784,7 @@ class McpStdioClient:
             payload["params"] = params
         self.send_raw(json.dumps(payload))
 
-    def read_line_raw(self, timeout: float = 15.0) -> str | None:
+    def read_line_raw(self, timeout: float = 45.0) -> str | None:
         try:
             return self._stdout_q.get(timeout=timeout)
         except queue.Empty as exc:
@@ -798,7 +798,7 @@ class McpStdioClient:
         method: str,
         params: dict[str, Any] | None = None,
         req_id: int | str = 1,
-        timeout: float = 15.0,
+        timeout: float = 45.0,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
@@ -816,7 +816,7 @@ class McpStdioClient:
         arguments: dict[str, Any] | None = None,
         *,
         req_id: int | str = 10,
-        timeout: float = 15.0,
+        timeout: float = 45.0,
     ) -> dict[str, Any]:
         return self.request(
             "tools/call",

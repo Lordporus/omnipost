@@ -166,7 +166,7 @@ class TestSettingsSaveLoadEnvAndHelpers:
         assert loaded["handle"] == "client1_handle"
         assert settings.get_browser_config(profile="client1")["port"] == 9333
         assert settings.get_platforms(profile="client1")["x"]["handle"] == "client1_handle"
-        assert str(settings.tzinfo(profile="client1")) == "UTC"
+        assert str(settings.tzinfo(profile="client1")) in ("UTC", "Coordinated Universal Time")
 
         # save_limit() updates only client1 config.json
         res = settings.save_limit(4000, profile="client1")
