@@ -430,11 +430,6 @@ def main(argv: list[str] | None = None) -> int:
             if plat_key in ("x", "linkedin", "threads"):
                 from scripts import browser
                 if not browser.alive():
-                    try:
-                        browser.ensure_chrome()
-                    except Exception:
-                        pass
-                if not browser.alive():
                     status = {"ok": False, "handle": getattr(adapter, "_handle", None) or "Not Running", "error": "Browser CDP daemon not active on port 9444"}
                 else:
                     status = adapter.check_session()
@@ -471,7 +466,13 @@ def main(argv: list[str] | None = None) -> int:
     targets = [adapter.platform_name.lower() for adapter in adapters]
     media_required = bool((settings.load().get("media") or {}).get("required", False))
 
-    if any(a.platform_name.lower() in ("x", "linkedin", "threads") for a in adapters):
+    needs_browser = any(
+        a.platform_name.lower() in ("x", "linkedin", "threads")
+        and not (hasattr(a, "_official_api_token") and a._official_api_token())
+        and not (hasattr(a, "_official_api_credentials") and all(a._official_api_credentials()))
+        for a in adapters
+    )
+    if needs_browser:
         from scripts import browser
         if not browser.alive():
             try:

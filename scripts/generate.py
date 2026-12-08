@@ -481,6 +481,95 @@ def _sanitize_takeaway(topic: dict[str, Any]) -> dict[str, Any]:
     return topic
 
 
+def _topic_fingerprint(text: str) -> str:
+    """Return a normalized lowercase alphanumeric fingerprint for topic dedup."""
+    cleaned = re.sub(r"https?://\S+", "", str(text or "")).lower()
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
+    return " ".join(cleaned.split())[:64]
+
+
+def load_recent_topic_fingerprints(
+    days: int = 7,
+    state_path: Path | None = None,
+    drafts_dir: Path | None = None,
+) -> set[str]:
+    """Collect normalized title/text/URL fingerprints from recent posts and drafts."""
+    import datetime as _dt
+
+    fingerprints: set[str] = set()
+    cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days)).strftime("%Y-%m-%d")
+
+    st_file = state_path or (ROOT / "state.json")
+    if st_file.exists():
+        try:
+            st = json.loads(st_file.read_text(encoding="utf-8"))
+            for post in st.get("posts") or []:
+                pdate = str(post.get("date") or "")[:10]
+                if pdate and pdate < cutoff:
+                    continue
+                for key in ("headline", "title", "text", "url", "repo_url"):
+                    val = str(post.get(key) or "").strip()
+                    if not val:
+                        continue
+                    if val.startswith(("http://", "https://")):
+                        fingerprints.add(val.rstrip("/").lower())
+                    else:
+                        first_line = val.splitlines()[0]
+                        fp = _topic_fingerprint(first_line)
+                        if len(fp) >= 12:
+                            fingerprints.add(fp)
+        except Exception:
+            pass
+
+    d_dir = drafts_dir or (ROOT / "drafts")
+    if d_dir.exists():
+        for draft_file in sorted(d_dir.glob("*_live.json"))[-14:]:
+            if draft_file.stem[:10] < cutoff:
+                continue
+            try:
+                draft = json.loads(draft_file.read_text(encoding="utf-8"))
+                topic = draft.get("topic") or {}
+                for val in (
+                    draft.get("headline"),
+                    topic.get("headline"),
+                    topic.get("repo_url"),
+                    topic.get("source_url"),
+                ):
+                    s = str(val or "").strip()
+                    if not s:
+                        continue
+                    if s.startswith(("http://", "https://")):
+                        fingerprints.add(s.rstrip("/").lower())
+                    else:
+                        fp = _topic_fingerprint(s)
+                        if len(fp) >= 12:
+                            fingerprints.add(fp)
+            except Exception:
+                continue
+
+    return fingerprints
+
+
+def filter_unseen_items(
+    items: list[dict[str, Any]],
+    fingerprints: set[str],
+) -> list[dict[str, Any]]:
+    """Filter out items matching recently posted topics; fall back if all were seen."""
+    if not items or not fingerprints:
+        return items
+    unseen: list[dict[str, Any]] = []
+    for item in items:
+        title_fp = _topic_fingerprint(str(item.get("title") or ""))
+        url_norm = str(item.get("repo_url") or item.get("url") or "").strip().rstrip("/").lower()
+        if (url_norm and url_norm in fingerprints) or (
+            len(title_fp) >= 12
+            and any(title_fp[:28] in fp or fp[:28] in title_fp for fp in fingerprints if not fp.startswith("http"))
+        ):
+            continue
+        unseen.append(item)
+    return unseen if unseen else items
+
+
 def generate_topic_from_items(
     kind: str,
     items: list[dict[str, Any]],

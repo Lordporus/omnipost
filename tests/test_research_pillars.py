@@ -158,8 +158,10 @@ def test_load_personal_wins(tmp_path: Path):
     assert all(w["source"] == "personal_wins" for w in wins)
     assert wins[0]["title"] == "Fixed Redis pool leak under peak load"
 
-    # Default repo drafts/wins.txt has only comments, so it should return [] cleanly
-    assert research.load_personal_wins() == []
+    # Comment-only file should return [] cleanly
+    comments_only = tmp_path / "comments_only.txt"
+    comments_only.write_text("# comment 1\n# comment 2\n\n", encoding="utf-8")
+    assert research.load_personal_wins(comments_only) == []
 
 
 def test_collect_tags_pillars_and_handles_github_failure():
@@ -181,8 +183,25 @@ def test_collect_tags_pillars_and_handles_github_failure():
     assert all(it["pillar"] in research.PILLARS for it in res["items"])
 
 
+def _make_test_png(*, blank: bool = False) -> bytes:
+    import io
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (1280, 720), color=(13, 17, 23))
+    draw = ImageDraw.Draw(img)
+    # Top navbar always present
+    draw.rectangle((0, 0, 1280, 64), fill=(22, 27, 34))
+    if not blank:
+        # High-contrast repo body content in lower 80%
+        draw.rectangle((80, 180, 1200, 660), fill=(240, 246, 252))
+        draw.rectangle((120, 220, 600, 320), fill=(9, 105, 218))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def test_capture_repo_screenshot_success_and_fail_safe(tmp_path: Path):
-    fake_png = b"\x89PNG\r\n\x1a\nfake-png-bytes"
+    fake_png = _make_test_png(blank=False)
     b64_png = base64.b64encode(fake_png).decode("ascii")
 
     sent_calls: list[tuple[str, dict]] = []
@@ -196,6 +215,9 @@ def test_capture_repo_screenshot_success_and_fail_safe(tmp_path: Path):
 
         async def __aexit__(self, *exc):
             return None
+
+        async def eval(self, js: str):
+            return True
 
         async def send(self, method: str, **params):
             sent_calls.append((method, params))
@@ -231,8 +253,30 @@ def test_capture_repo_screenshot_success_and_fail_safe(tmp_path: Path):
     }) in sent_calls
     assert any(m == "Page.captureScreenshot" for m, _ in sent_calls)
 
-    # Fail-safe checks: never raise, return None
+    # Fail-safe checks: never raise, return None when both CDP and OpenGraph fail
     assert github_capture.capture_repo_screenshot("", out_path=out_file) is None
     assert github_capture.capture_repo_screenshot("not-a-url", out_path=out_file) is None
-    with patch("scripts.github_capture._capture_async", side_effect=RuntimeError("boom")):
+    with patch("scripts.github_capture._capture_async", side_effect=RuntimeError("boom")), \
+         patch("scripts.github_capture._fetch_github_opengraph", return_value=None):
         assert github_capture.capture_repo_screenshot("https://github.com/acme/fast-agent", out_path=out_file) is None
+
+
+def test_capture_repo_screenshot_rejects_blank_and_falls_back_to_opengraph(tmp_path: Path):
+    blank_png = _make_test_png(blank=True)
+    og_png = _make_test_png(blank=False)
+
+    assert github_capture.is_valid_repo_screenshot(blank_png) is False
+    assert github_capture.is_valid_repo_screenshot(og_png) is True
+
+    out_file = tmp_path / "shots" / "fallback.png"
+    with patch("scripts.github_capture._capture_async", return_value=blank_png), \
+         patch("scripts.github_capture._fetch_github_opengraph", return_value=og_png) as mock_og:
+        result = github_capture.capture_repo_screenshot(
+            "https://github.com/acme/fast-agent",
+            out_path=out_file,
+            port=9444,
+        )
+
+    mock_og.assert_called_once_with("https://github.com/acme/fast-agent")
+    assert result == out_file
+    assert out_file.read_bytes() == og_png

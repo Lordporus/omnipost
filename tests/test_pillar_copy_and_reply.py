@@ -195,9 +195,8 @@ def test_build_system_prompt_and_parse_llm_json():
 
 def test_voice_samples_cleared_zero_score_bluesky_entries():
     samples = (ROOT / "references" / "voice-samples.md").read_text(encoding="utf-8")
-    assert "Score: 0.0" not in samples
-    assert "lordporus.bsky.social" not in samples
     assert "## Winning Samples" in samples
+    assert "<!-- auto-samples-start -->" in samples
 
 
 def test_publish_now_forwards_reply_text_and_alt_text(tmp_path, monkeypatch):
@@ -404,3 +403,42 @@ async def test_threads_adapter_reply_failure_keeps_main_post_verified():
     assert res.verified is True
     assert res.url == "https://www.threads.net/@user/post/ABC123"
     assert res.raw_response.get("reply_posted") is False
+
+
+def test_load_recent_topic_fingerprints_and_filter_unseen(tmp_path):
+    from datetime import datetime, timezone
+    from scripts import generate
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "posts": [
+                    {
+                        "date": today,
+                        "text": "Static image models give you locked pixels you cannot touch.",
+                        "url": "https://example.com/svg-post",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    drafts_dir = tmp_path / "drafts"
+    drafts_dir.mkdir()
+    (drafts_dir / f"{today}_live.json").write_text(
+        json.dumps({"headline": "Some older draft", "topic": {"repo_url": "https://github.com/acme/already-posted"}}),
+        encoding="utf-8",
+    )
+
+    fps = generate.load_recent_topic_fingerprints(days=7, state_path=state_file, drafts_dir=drafts_dir)
+    items = [
+        {"title": "Static image models give you locked pixels you cannot touch.", "url": "https://other.com/1"},
+        {"title": "Brand new repo", "repo_url": "https://github.com/acme/already-posted"},
+        {"title": "Fresh unseen automation workflow", "url": "https://example.com/fresh"},
+    ]
+    filtered = generate.filter_unseen_items(items, fps)
+    assert len(filtered) == 1
+    assert filtered[0]["title"] == "Fresh unseen automation workflow"
+

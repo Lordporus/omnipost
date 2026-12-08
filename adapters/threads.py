@@ -565,7 +565,7 @@ class ThreadsAdapter(PlatformAdapter):
             for attempt in range(3):
                 if attempt > 0:
                     try:
-                        await page.send("Page.navigate", url="https://www.threads.com/compose")
+                        await page.send("Page.navigate", url=self.get_base_url())
                         await browser.settle_page(page, 6.0)
                     except (CDPError, OSError, asyncio.TimeoutError):
                         pass

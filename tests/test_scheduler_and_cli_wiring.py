@@ -203,9 +203,16 @@ def test_cmd_post_non_repo_pillar_generates_infocard_and_carousel(tmp_path: Path
         "category": "WORKFLOW DIAGRAM",
         "pillar": "workflow_diagram",
         "source_url": "https://example.com/workflow",
-        "body": "Use bounded exponential backoff with explicit state transitions.",
-        "points": ["Atomic claim locks", "Dead-letter quarantine", "Replayable ledger"],
-        "takeaway": "Every retry loop needs a terminal state.",
+        "body": (
+            "Use bounded exponential backoff with explicit state transitions so worker fleets never spin on poisoned payloads. "
+            "Pair atomic claim leases with deterministic dead-letter routing to keep queue depth predictable under load."
+        ),
+        "points": [
+            "Enforce atomic claim locks with strict lease expiry.",
+            "Quarantine repeated failures into a dead-letter queue.",
+            "Persist a replayable state ledger for safe recovery.",
+        ],
+        "takeaway": "Every retry loop needs a terminal state and explicit ownership.",
     }
 
     with (

@@ -1,0 +1,2 @@
+recursive-include render/assets *
+include render/*.html render/*.md

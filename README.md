@@ -3,32 +3,30 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lordporus/omnipost/releases"><img src="https://img.shields.io/badge/version-3.0.0-00F59B.svg?style=flat-square&labelColor=06090E" alt="Version 3.0.0" /></a>
+  <a href="https://github.com/Lordporus/omnipost/releases"><img src="https://img.shields.io/badge/version-4.0.0-00F59B.svg?style=flat-square&labelColor=06090E" alt="Version 4.0.0" /></a>
   <a href="https://python.org"><img src="https://img.shields.io/badge/python-3.10--3.12-06B6D4.svg?style=flat-square&labelColor=06090E" alt="Python 3.10-3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981.svg?style=flat-square&labelColor=06090E" alt="License MIT" /></a>
-  <a href="https://github.com/Lordporus/omnipost/actions"><img src="https://img.shields.io/badge/tests-494%20passed-00F59B.svg?style=flat-square&labelColor=06090E" alt="Tests 494 Passed" /></a>
-  <img src="https://img.shields.io/badge/api_cost-$0_forever-F59E0B.svg?style=flat-square&labelColor=06090E" alt="Zero API Cost" />
+  <a href="https://github.com/Lordporus/omnipost/actions"><img src="https://img.shields.io/badge/mcp-stdio_JSON--RPC-00F59B.svg?style=flat-square&labelColor=06090E" alt="MCP Ready" /></a>
+  <img src="https://img.shields.io/badge/api_cost-$0_CDP_%2B_Dual_Mode-F59E0B.svg?style=flat-square&labelColor=06090E" alt="Zero API Cost + Dual Mode" />
   <img src="https://img.shields.io/badge/docker-ready-38BDF8.svg?style=flat-square&labelColor=06090E" alt="Docker Ready" />
 </p>
 
-<h1 align="center">OmniPost V3.0</h1>
+<h1 align="center">OmniPost V4.0</h1>
 
 <p align="center">
-  <b>Autonomous, Zero-Cost Cross-Platform Publishing Syndicate for AI Agents & Technical Builders.</b><br />
-  <i>Simultaneous distribution across X, Bluesky, LinkedIn, and Meta Threads without SaaS fees, recurring API subscriptions, or platform limits.</i>
+  <b>Open-Core CLI, MCP Server & Autonomous Cross-Platform Publishing Engine for Builders & Agencies.</b><br />
+  <i>Simultaneous distribution across X, Bluesky, LinkedIn, and Meta Threads with $0 Chrome CDP or Official API Dual Mode.</i>
 </p>
 
 ---
 
-## What's New in 3.0 (Standalone Open-Source CLI & Viral Pivot)
+## What's New in 4.0 (Commercial Open-Core CLI, MCP & Multi-Profile)
 
-* **Unified `omnipost` CLI & Zero-Agent Execution**: No external coding agents (Antigravity/OpenCode) needed. Install with `pip install -e .` and run `omnipost post`, `omnipost doctor`, or `omnipost setup` directly from any standard shell.
-* **100% Pure Text-Only 3-Beat Engine**: Replaces low-converting corporate AI summaries, bullet lists (`•`), dangling ellipses (`...`), and auto-attached card images with natural 3-beat builder copy (`Hook -> Architectural Friction -> Takeaway`) across all 4 channels (X, Bluesky, LinkedIn, Threads), with automatic Threads character-band fitting (`<= 480`).
-* **Closed-Loop CDP Analytics & Viral Radar (`omnipost analytics`, `omnipost radar`)**: Scrapes real impressions, views, likes, and replies across X, LinkedIn, Threads, and Bluesky over CDP, syncing winning hooks and anti-patterns into `references/voice-samples.md` while surfacing trending AI/automation posts on X.
-* **Smart LLM Resilience & Threads Reload Verification**: Handles `429` rate limits with `Retry-After` + exponential backoff, falls back across Gemini models on `503`/`404`, and reloads the Threads profile (`Page.reload`) on readback retries for reliable verification.
-* **3-Tier Viral Friction Sourcing**: Scrapes real developer friction from Hacker News and tech discourse, scoring every topic on a 1-10 Viral Friction Gate (Myth-Busting, Developer Pain, Debate Potential) before generation.
-* **Self-Healing Browser Lifecycle**: The CLI automatically verifies, launches, and heals the background Chrome/Edge CDP automation session with persistent session profiles.
-* **Multi-LLM Native Support**: Seamlessly configure Google Gemini, OpenAI, Anthropic Claude, OpenRouter, or 100% local Ollama/vLLM models via `.env`.
+* **Commercial CLI (`omnipost init`, `post --repo`, `schedule`, `doctor`, `mcp`, `activate`)**: Zero-friction onboarding (`omnipost init`), OS-native silent scheduling (`omnipost schedule --install`), and one-command GitHub repository shipping (`omnipost post --repo <url>`).
+* **Native MCP Server (`omnipost mcp`)**: Standard stdio JSON-RPC 2.0 server exposing `doctor`, `draft_post`, `capture_repo`, `publish_post` (safe `dry_run=True` default), and `get_analytics` for Claude Desktop, Cursor, and Windsurf.
+* **Isolated Multi-Client Profiles (`--profile <name>`)**: Strict per-profile isolation under `~/.omnipost/profiles/<name>/` (`config.json`, `.env`, `state.json`, `drafts/`, `shots/`, `browser-profile/`), while preserving full backward compatibility with root `~/.omnipost/` for default users.
+* **Dual Mode Delivery (Official REST + `$0` CDP Fallback)**: Automatically uses Official X API v2 (`OMNIPOST_X_ACCESS_TOKEN`) or Official LinkedIn REST (`OMNIPOST_LINKEDIN_ACCESS_TOKEN` + `OMNIPOST_LINKEDIN_PERSON_URN`) when configured, and seamlessly falls back to `$0` Chrome CDP without launching Chrome when official APIs cover all target platforms.
+* **Open-Core Licensing (`omnipost activate <KEY>`)**: Polar.sh license activation with deterministic machine fingerprinting, atomic `~/.omnipost/license.json` caching, and a 14-day offline grace window (Free MIT core, Pro 2-device, Agency 5-device).
 
 ---
 
@@ -176,60 +174,55 @@ python -m render.carousel --preview-only
 > Requires Python 3.10+. Works on Windows, macOS, and Linux.
 
 ```bash
-# 1. Clone the repository
+# 1. Install (or clone & install editable for development)
 git clone https://github.com/Lordporus/omnipost.git
 cd omnipost
-
-# 2. Install the package in editable mode
 pip install -e .
 
-# 3. Run the interactive onboarding setup
-omnipost setup
+# 2. Run interactive onboarding (supports isolated --profile <name>)
+omnipost init
 
-# 4. Check system readiness & browser sessions
-omnipost doctor
+# 3. Check system readiness, license tier & browser sessions
+omnipost doctor --no-live
 
-# 5. Drop a live post across all platforms!
-omnipost post
+# 4. Preview a post safely without publishing
+omnipost post --repo https://github.com/your/repo --dry-run
 ```
 
-> **Prefer Zero-Install?** You can also run commands directly with Python:
-> `python omnipost.py post --dry-run` or `python omnipost.py doctor`
+> **Prefer Zero-Install?** Run directly via module: `python -m omnipost.cli doctor --no-live`
 
 ---
 
 ## The Core Command Suite
 
 ```bash
+# Onboarding & OS-native silent scheduling
+omnipost init                         # Interactive setup wizard (add --profile clientA for agencies)
+omnipost schedule --install           # Register silent OS scheduled tasks
+omnipost schedule --status            # Inspect scheduled task status
+
 # Sourcing -> Scoring -> Drafting -> Guardrails -> 4-Channel Live Publish
 omnipost post
+omnipost post --dry-run               # Preview character budgets & Humanity Gate without publishing
+omnipost post --repo https://github.com/acme/router --dry-run
+omnipost post --profile clientA --topic "Why deterministic state machines beat agent loops" --dry-run
+omnipost post --platforms x,linkedin  # Target specific networks only
 
-# Simulate generation and inspect character budgets & Humanity Gate in terminal
-omnipost post --dry-run
+# MCP Server for AI IDEs (Claude Desktop, Cursor, Windsurf)
+omnipost mcp                          # Starts stdio JSON-RPC 2.0 server
 
-# Turn a custom thought or article URL into multi-platform viral copy
-omnipost post --topic "Why deterministic SQLite state beats vector database microservices" --archetype build_in_public
-
-# Target specific networks only
-omnipost post --platforms x,linkedin
-
-# Publish an existing draft file (or single-slot auto-fitted pipeline)
-omnipost post --draft drafts/2026-11-18.json
-python scripts/publish_now.py --single
+# License activation (Pro / Agency via Polar.sh)
+omnipost activate <LICENSE-KEY>
 
 # Closed-loop CDP analytics & trending post radar
-omnipost analytics         # Scrape real views/impressions & sync winning hooks to voice-samples.md
-omnipost radar --limit 5   # Surface top 5 trending AI/automation posts on X
+omnipost analytics                    # Scrape real views/impressions & sync winning hooks
+omnipost radar --limit 5              # Surface top 5 trending AI/automation posts on X
 
 # Check system health, accounts, and live CDP ports
-omnipost doctor
+omnipost doctor [--live|--no-live] [--profile clientA]
 
-# Browser session helpers
-omnipost browser start   # Launch automation browser session
-omnipost browser status  # Check CDP connectivity and active tabs
-omnipost browser close   # Terminate background automation browser
-
-# Run the 24/7 background scheduler daemon
+# Browser session helpers & background daemon
+omnipost browser start|status|close
 omnipost daemon
 ```
 

@@ -31,6 +31,11 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 try:
+    from scripts import settings
+except ImportError:
+    import settings
+
+try:
     from scripts.prereq_check import guarantee_state_files
 except ImportError:
     from prereq_check import guarantee_state_files
@@ -142,6 +147,7 @@ def run_wizard(
     defaults: bool = False,
     root: Path | None = None,
     inputs: list[str] | None = None,
+    profile: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Runs the 6-step configuration wizard.
 
@@ -149,8 +155,19 @@ def run_wizard(
     Writes to config.json and .env in root.
     Calls prereq_check.guarantee_state_files(root).
     """
-    base = root if root is not None else ROOT
+    active_profile = (
+        profile
+        if (profile is not None and profile != "")
+        else (os.environ.get("OMNIPOST_PROFILE") or None)
+    )
+    if root is not None:
+        base = Path(root)
+    else:
+        base = settings.resolve_paths(profile=active_profile)["root"]
     base.mkdir(parents=True, exist_ok=True)
+    sub_env = os.environ.copy()
+    if active_profile:
+        sub_env["OMNIPOST_PROFILE"] = active_profile
 
     # 1. Load initial template config
     example_path = base / "config.example.json"
@@ -436,6 +453,7 @@ def run_wizard(
                     res = subprocess.run(
                         [sys.executable, str(ROOT / "scripts" / "post.py"), "measure", "--save"],
                         cwd=str(ROOT),
+                        env=sub_env,
                         capture_output=True,
                         text=True,
                         timeout=60,
@@ -579,6 +597,7 @@ def run_wizard(
                 comp_res = subprocess.run(
                     [sys.executable, str(ROOT / "scripts" / "post.py"), "compose", "--text", test_post_text, "--dry-run"],
                     cwd=str(ROOT),
+                    env=sub_env,
                     capture_output=True,
                     text=True,
                     timeout=45,
@@ -590,6 +609,7 @@ def run_wizard(
                         post_res = subprocess.run(
                             [sys.executable, str(ROOT / "scripts" / "post.py"), "post", "--text", test_post_text],
                             cwd=str(ROOT),
+                            env=sub_env,
                             capture_output=True,
                             text=True,
                             timeout=90,
@@ -643,13 +663,28 @@ def main() -> None:
         default=None,
         help="Target repository directory (default: repo root)",
     )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Target profile workspace name",
+    )
 
     args = parser.parse_args()
 
-    root_path = Path(args.root).resolve() if args.root else ROOT
+    active_profile = (
+        args.profile
+        if (args.profile is not None and args.profile != "")
+        else (os.environ.get("OMNIPOST_PROFILE") or None)
+    )
+    root_path = (
+        Path(args.root).resolve()
+        if args.root
+        else settings.resolve_paths(profile=active_profile)["root"]
+    )
 
     print("=================================================================")
-    print("                OmniPost V2.0 Setup & Onboarding                 ")
+    print("                OmniPost V4.0 Setup & Onboarding                 ")
     print("=================================================================")
 
     config, env_vars = run_wizard(
@@ -657,6 +692,7 @@ def main() -> None:
         test_mode=args.test_mode,
         defaults=args.defaults,
         root=root_path,
+        profile=active_profile,
     )
 
     print("\n[SUCCESS] Configuration complete!")

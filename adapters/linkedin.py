@@ -502,10 +502,15 @@ class LinkedInAdapter(PlatformAdapter):
         malformed timestamp fails closed with ``RateLimitError`` rather than
         silently allowing a post.
         """
+        state_file = (
+            STATE_PATH
+            if STATE_PATH != (ROOT / "state.json")
+            else settings.resolve_paths()["state"]
+        )
         try:
-            if not STATE_PATH.exists():
+            if not state_file.exists():
                 return True, None
-            st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            st = json.loads(state_file.read_text(encoding="utf-8"))
             last_dt = _last_linkedin_post_at(st)
             if last_dt is None:
                 return True, None
@@ -756,7 +761,7 @@ class LinkedInAdapter(PlatformAdapter):
 
             # Upload processing, then the title + Done step
             title_done = False
-            for _ in range(20):
+            for _ in range(35):
                 await asyncio.sleep(1.0)
                 if await page.eval(f"({DOCUMENT_TITLE_JS})({json.dumps(clean_title)})") == "done_clicked":
                     title_done = True
@@ -1039,8 +1044,98 @@ class LinkedInAdapter(PlatformAdapter):
         finally:
             await page.__aexit__(None, None, None)
 
+    def _official_api_credentials(self) -> tuple[str, str]:
+        token = settings.get_env("OMNIPOST_LINKEDIN_ACCESS_TOKEN").strip()
+        urn = settings.get_env("OMNIPOST_LINKEDIN_PERSON_URN").strip()
+        if not (token and urn):
+            cfg = settings.load()
+            li_cfg = cfg.get("platforms", {}).get("linkedin", {})
+            if isinstance(li_cfg, dict):
+                token = token or str(li_cfg.get("access_token") or "").strip()
+                urn = urn or str(li_cfg.get("person_urn") or "").strip()
+        if urn and not urn.startswith("urn:"):
+            urn = f"urn:li:person:{urn}"
+        return token, urn
+
+    def _publish_official_api(self, payload: PublishPayload, token: str, author_urn: str) -> PublishResult:
+        """Publish to LinkedIn REST `POST /rest/posts` when token + person_urn are configured."""
+        import requests
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "LinkedIn-Version": "202405",
+            "X-Restli-Protocol-Version": "2.0.0",
+        }
+        body = {
+            "author": author_urn,
+            "commentary": payload.text,
+            "visibility": "PUBLIC",
+            "distribution": {
+                "feedDistribution": "MAIN_FEED",
+                "targetEntities": [],
+                "thirdPartyDistributionChannels": [],
+            },
+            "lifecycleState": "PUBLISHED",
+            "isReshareDisabledByAuthor": False,
+        }
+        try:
+            resp = requests.post(
+                "https://api.linkedin.com/rest/posts",
+                headers=headers,
+                json=body,
+                timeout=30,
+            )
+            if resp.status_code not in (200, 201):
+                err_data = resp.json() if resp.content else {}
+                msg = err_data.get("message") or f"HTTP {resp.status_code}"
+                return PublishResult(
+                    platform="linkedin",
+                    success=False,
+                    verified=False,
+                    error=f"LinkedIn API error: {msg}",
+                    raw_response=err_data if isinstance(err_data, dict) else {"status": resp.status_code},
+                )
+            post_id = str(resp.headers.get("x-restli-id") or "").strip()
+            if not post_id and resp.content:
+                try:
+                    post_id = str((resp.json() or {}).get("id") or "").strip()
+                except Exception:
+                    pass
+            post_url = f"https://www.linkedin.com/feed/update/{post_id}/" if post_id else None
+            res_obj = PublishResult(
+                platform="linkedin",
+                success=True,
+                post_id=post_id or None,
+                url=post_url,
+                verified=True,
+                raw_response={"id": post_id, "mode": "official_api"},
+            )
+            try:
+                from datetime import datetime, timezone
+                from scripts import ledger
+                now = datetime.now(timezone.utc)
+                st = ledger.load_state()
+                ledger.record_platform_status(
+                    st,
+                    date=now.strftime("%Y-%m-%d"),
+                    slot="manual",
+                    platform="linkedin",
+                    result=res_obj,
+                    text=payload.text,
+                    auto_save=True,
+                )
+            except Exception:
+                pass
+            return res_obj
+        except Exception as exc:
+            return PublishResult(platform="linkedin", success=False, verified=False, error=str(exc))
+
     def publish(self, payload: PublishPayload) -> PublishResult:
-        """Publish post text to LinkedIn via CDP."""
+        """Publish post to LinkedIn via official REST API if configured, else CDP."""
+        token, author_urn = self._official_api_credentials()
+        if token and author_urn:
+            return self._publish_official_api(payload, token, author_urn)
         try:
             return asyncio.run(self._async_publish(payload))
         except AdapterError as exc:

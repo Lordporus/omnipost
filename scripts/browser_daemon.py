@@ -19,10 +19,13 @@ if str(ROOT) not in sys.path:
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-try:
-    import settings
-except ImportError:
-    from scripts import settings
+if __package__:
+    from . import settings
+else:
+    try:
+        from scripts import settings
+    except ImportError:
+        import settings
 
 
 def is_browser_running(port: int = 9444, timeout: float = 2.0) -> bool:
@@ -55,44 +58,45 @@ def stop_browser_processes(port: int = 9444) -> None:
     time.sleep(1.0)
 
 
-def ensure_browser_running(max_wait_seconds: int = 15) -> bool:
+def _env_var(key: str, profile: str | None = None) -> str:
+    if settings._resolve_profile_name(profile) is not None:
+        return settings.get_env(key, profile=profile)
+    return (os.environ.get(key) or "").strip()
+
+
+def ensure_browser_running(max_wait_seconds: int = 15, profile: str | None = None) -> bool:
     """Checks if browser is running; if not, spawns it and waits for CDP readiness."""
-    cfg = settings.get_browser_config()
+    full_cfg = settings.load(profile=profile) if profile is not None else settings.load()
+    cfg = (
+        settings.get_browser_config(full_cfg, profile=profile)
+        if profile is not None
+        else settings.get_browser_config()
+    )
     port = cfg.get("port", 9444)
     if is_browser_running(port=port):
         return True
 
+    found_chrome = settings.find_chrome()
     exe = (
         cfg.get("chrome_path")
-        or os.environ.get("CHROME_PATH")
-        or (str(settings.find_chrome()) if settings.find_chrome() else None)
+        or _env_var("CHROME_PATH", profile=profile)
+        or (str(found_chrome) if found_chrome else None)
         or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
     )
     if not Path(exe).exists() and sys.platform == "win32":
         exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 
-    try:
-        home_dir = Path.home()
-        if str(home_dir) == "~":
-            home_dir = Path(".")
-    except Exception:
-        home_dir = Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or ".")
-
-    legacy_profile = home_dir / ".tweetytweets" / "edge-profile"
-    default_profile = home_dir / ".omnipost" / "edge-profile"
-    try:
-        if legacy_profile.exists() and not default_profile.exists():
-            profile_path = str(legacy_profile)
-        else:
-            profile_path = str(default_profile)
-    except OSError:
-        profile_path = str(default_profile)
-    profile = (
-        cfg.get("profile_dir")
-        or os.environ.get("BROWSER_PROFILE")
-        or profile_path
-    )
-    prof_p = Path(profile)
+    raw_prof = cfg.get("profile_dir") or _env_var("BROWSER_PROFILE", profile=profile)
+    if raw_prof:
+        profile_dir_str = os.path.expanduser(str(raw_prof))
+        prof_p = Path(profile_dir_str)
+    else:
+        prof_p = (
+            settings.profile_dir(full_cfg, profile=profile)
+            if profile is not None
+            else settings.profile_dir(full_cfg)
+        )
+        profile_dir_str = str(prof_p)
     try:
         prof_p.mkdir(parents=True, exist_ok=True)
         for f in prof_p.glob("Singleton*"):
@@ -103,10 +107,10 @@ def ensure_browser_running(max_wait_seconds: int = 15) -> bool:
     except Exception:
         pass
 
-    is_headless = bool(cfg.get("headless", False) or os.environ.get("HEADLESS") == "1")
+    is_headless = bool(cfg.get("headless", False) or _env_var("HEADLESS", profile=profile) == "1")
     is_container_or_linux = (
         sys.platform.startswith("linux")
-        or os.environ.get("IS_DOCKER") == "1"
+        or _env_var("IS_DOCKER", profile=profile) == "1"
         or is_headless
     )
 
@@ -148,7 +152,7 @@ def ensure_browser_running(max_wait_seconds: int = 15) -> bool:
                 f'"{exe}" '
                 f'--remote-debugging-port={port} '
                 f'--remote-allow-origins=* '
-                f'--user-data-dir="{profile}" '
+                f'--user-data-dir="{profile_dir_str}" '
                 f'--new-window '
                 f'--window-size=1280,800 '
                 f'--window-position=50,50 '
@@ -175,7 +179,7 @@ def ensure_browser_running(max_wait_seconds: int = 15) -> bool:
         exe,
         f"--remote-debugging-port={port}",
         f"--remote-allow-origins=*",
-        f"--user-data-dir={profile}",
+        f"--user-data-dir={profile_dir_str}",
         "--no-first-run",
         "--no-default-browser-check",
     ]
@@ -203,8 +207,16 @@ def ensure_browser_running(max_wait_seconds: int = 15) -> bool:
 
 
 if __name__ == "__main__":
-    if ensure_browser_running():
-        print("[DAEMON] Browser CDP automation session is ONLINE on port 9444.")
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Browser Lifecycle Daemon for OmniPost.")
+    ap.add_argument("--profile", default=None, help="Profile workspace name")
+    args = ap.parse_args()
+
+    full_cfg = settings.load(profile=args.profile)
+    port = settings.get_browser_config(full_cfg, profile=args.profile).get("port", 9444)
+    if ensure_browser_running(profile=args.profile):
+        print(f"[DAEMON] Browser CDP automation session is ONLINE on port {port}.")
         sys.exit(0)
     else:
         print("[DAEMON] Failed to start browser CDP session.", file=sys.stderr)

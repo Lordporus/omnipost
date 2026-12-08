@@ -30,6 +30,9 @@ venv/
 *.log
 .pytest_cache/
 .coverage
+dist/
+build/
+*.egg-info/
 
 # local analysis notes - working documents, not part of the product
 AUDIT_AND_GAP_ANALYSIS.md

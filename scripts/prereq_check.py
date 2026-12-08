@@ -18,13 +18,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-try:
-    import settings
-except ImportError:
-    from scripts import settings
+if __package__:
+    from . import settings
+else:
+    try:
+        from scripts import settings
+    except ImportError:
+        import settings
 
 
-def guarantee_state_files(root: Path | None = None) -> None:
+def guarantee_state_files(root: Path | None = None, profile: str | None = None) -> None:
     """Ensures state.json and .env exist as regular files (not directories).
 
     - If state.json or .env is a directory, raises ValueError.
@@ -32,7 +35,8 @@ def guarantee_state_files(root: Path | None = None) -> None:
     - If .env missing, writes empty file.
     - Ensures drafts/, swipe/, scratch/ directories exist.
     """
-    base = root if root is not None else ROOT
+    base = Path(root) if root is not None else settings.resolve_paths(profile=profile)["root"]
+    base.mkdir(parents=True, exist_ok=True)
 
     state_path = base / "state.json"
     if state_path.is_dir():
@@ -50,7 +54,7 @@ def guarantee_state_files(root: Path | None = None) -> None:
         (base / dir_name).mkdir(parents=True, exist_ok=True)
 
 
-def check_prerequisites(root: Path | None = None) -> dict[str, Any]:
+def check_prerequisites(root: Path | None = None, profile: str | None = None) -> dict[str, Any]:
     """Runs system diagnostics:
 
     - python: sys.version_info >= (3, 10)
@@ -61,7 +65,8 @@ def check_prerequisites(root: Path | None = None) -> dict[str, Any]:
     - ledger_writable: atomic write & delete of .write_test.tmp
     - state_files_guaranteed: calls guarantee_state_files()
     """
-    base = root if root is not None else ROOT
+    base = Path(root) if root is not None else settings.resolve_paths(profile=profile)["root"]
+    base.mkdir(parents=True, exist_ok=True)
     diagnostics: dict[str, Any] = {}
 
     # 1. Python Check
@@ -86,7 +91,12 @@ def check_prerequisites(root: Path | None = None) -> dict[str, Any]:
     browser_path = ""
     browser_ok = False
     try:
-        cfg = settings.load() if hasattr(settings, "load") else {}
+        if root is not None and profile is None and (base / "config.json").exists():
+            cfg = json.loads((base / "config.json").read_text(encoding="utf-8"))
+        elif hasattr(settings, "load"):
+            cfg = settings.load(profile=profile) if profile is not None else settings.load()
+        else:
+            cfg = {}
         explicit = (cfg.get("browser") or {}).get("chrome_path") or ""
         found = settings.find_chrome(explicit) if hasattr(settings, "find_chrome") else None
         if found:
@@ -150,7 +160,7 @@ def check_prerequisites(root: Path | None = None) -> dict[str, Any]:
     # 7. State Files Guaranteed Check
     state_ok = False
     try:
-        guarantee_state_files(base)
+        guarantee_state_files(base, profile=profile)
         state_ok = True
     except Exception:
         state_ok = False
@@ -159,8 +169,13 @@ def check_prerequisites(root: Path | None = None) -> dict[str, Any]:
     return diagnostics
 
 
-def main() -> None:
-    results = check_prerequisites()
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="OmniPost prerequisite & diagnostic checker")
+    ap.add_argument("--profile", default=None, help="Profile workspace name")
+    args = ap.parse_args(argv)
+    results = check_prerequisites(profile=args.profile)
     print(json.dumps(results, indent=2))
     all_ok = (
         results["python"]["ok"]

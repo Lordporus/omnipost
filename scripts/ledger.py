@@ -28,16 +28,32 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import settings  # noqa: E402
+if __package__:
+    from . import settings  # noqa: E402
+else:
+    import settings  # noqa: E402
+
 from adapters.base import PublishResult  # noqa: E402
 
-try:
-    from scripts.errors import StateCorruptionError, StateError, StateLockTimeout
-except ImportError:  # direct script execution
-    from errors import StateCorruptionError, StateError, StateLockTimeout
+if __package__:
+    from .errors import StateCorruptionError, StateError, StateLockTimeout  # noqa: E402
+else:
+    try:
+        from scripts.errors import StateCorruptionError, StateError, StateLockTimeout  # noqa: E402
+    except ImportError:  # direct script execution
+        from errors import StateCorruptionError, StateError, StateLockTimeout  # noqa: E402
 
-STATE_PATH = ROOT / "state.json"
+_DEFAULT_STATE_PATH = ROOT / "state.json"
+STATE_PATH = _DEFAULT_STATE_PATH
 CURRENT_SCHEMA_VERSION = "3.0"
+
+
+def _resolve_state_path(path: Path | None = None, profile: str | None = None) -> Path:
+    if path:
+        return Path(path)
+    if profile is None and STATE_PATH != _DEFAULT_STATE_PATH:
+        return Path(STATE_PATH)
+    return settings.state_path(profile=profile)
 
 STATUS_PUBLISHED_VERIFIED = "published_verified"
 STATUS_SUBMITTED_UNVERIFIED = "submitted_unverified"
@@ -177,9 +193,9 @@ def _save_state_locked(data: dict, target: Path) -> None:
     _atomic_write_text(backup, content)
 
 
-def _clean_state() -> dict:
+def _clean_state(profile: str | None = None) -> dict:
     try:
-        cfg = settings.load()
+        cfg = settings.load(profile=profile)
     except Exception:
         cfg = {}
     return {
@@ -285,9 +301,9 @@ def migrate_state(data: dict) -> dict:
     return migrated
 
 
-def load_state(path: Path | None = None) -> dict:
+def load_state(path: Path | None = None, profile: str | None = None) -> dict:
     """Load and migrate state, quarantining corruption and restoring the backup."""
-    target = Path(path) if path else STATE_PATH
+    target = _resolve_state_path(path, profile=profile)
     journal = target.with_name(target.name + ".next")
     if journal.exists():
         try:
@@ -310,7 +326,7 @@ def load_state(path: Path | None = None) -> dict:
             return migrated
 
     if not target.exists():
-        return _clean_state()
+        return _clean_state(profile=profile)
 
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
@@ -343,9 +359,9 @@ def load_state(path: Path | None = None) -> dict:
         ) from exc
 
 
-def save_state(data: dict, path: Path | None = None) -> None:
+def save_state(data: dict, path: Path | None = None, profile: str | None = None) -> None:
     """Atomically save state and refresh the backup, acquiring the lock if needed."""
-    target = Path(path) if path else STATE_PATH
+    target = _resolve_state_path(path, profile=profile)
     if _resolved(target) in _held_locks():
         _save_state_locked(data, target)
         return
@@ -355,14 +371,18 @@ def save_state(data: dict, path: Path | None = None) -> None:
 
 
 @contextmanager
-def state_transaction(path: Path | None = None, timeout: float = 30.0) -> Iterator[dict]:
+def state_transaction(
+    path: Path | None = None,
+    timeout: float = 30.0,
+    profile: str | None = None,
+) -> Iterator[dict]:
     """Lock, load, yield for mutation, then atomically save on clean exit."""
-    target = Path(path) if path else STATE_PATH
+    target = _resolve_state_path(path, profile=profile)
     with _state_lock(target, timeout=timeout):
         resolved = _resolved(target)
         _held_locks().add(resolved)
         try:
-            state = load_state(target)
+            state = load_state(target, profile=profile)
             yield state
             _save_state_locked(state, target)
         finally:
@@ -434,6 +454,7 @@ def reserve_idempotency(
     allow_failed: bool = False,
     path: Path | None = None,
     timeout: float = 30.0,
+    profile: str | None = None,
 ) -> bool:
     """Reserve a pending publish attempt before dispatch.
 
@@ -448,8 +469,8 @@ def reserve_idempotency(
     except ValueError as exc:
         raise StateError(f"invalid idempotency key: {key}") from exc
 
-    target = Path(path) if path else STATE_PATH
-    with state_transaction(target, timeout=timeout) as state:
+    target = _resolve_state_path(path, profile=profile)
+    with state_transaction(target, timeout=timeout, profile=profile) as state:
         existing = get_idempotency_record(state, key)
         if existing is not None and not force:
             if not (
@@ -579,6 +600,7 @@ def record_platform_status(
     auto_save: bool = True,
     path: Path | None = None,
     idempotency_key: str | None = None,
+    profile: str | None = None,
 ) -> dict:
     """Record a platform result with a locked read-modify-write when persisting."""
     if not auto_save:
@@ -593,8 +615,8 @@ def record_platform_status(
             idempotency_key=idempotency_key,
         )
 
-    target = Path(path) if path else STATE_PATH
-    with state_transaction(target) as fresh:
+    target = _resolve_state_path(path, profile=profile)
+    with state_transaction(target, profile=profile) as fresh:
         _record_platform_status_locked(
             fresh,
             date,

@@ -415,6 +415,7 @@ def build_system_prompt(
         "    \"slides\": list of 4 objects [{\"header\": string, \"body\": string}]",
         "",
         "Editorial rules (apply to every platform):",
+        "- PRACTITIONER VOICE & ANTI-FABRICATION: For personal_wins items, write in direct first-person ('I built...', 'I fixed...', 'I replaced...'). For third-party news, launches, or repos, use an authentic practitioner observer voice ('Checked out...', 'Looking at...', 'The interesting shift in [Name] is...') and STRICTLY FORBID inventing fake personal actions (never claim 'I installed X on my Mac' or 'We benchmarked Y' unless explicitly stated in the source item). Also ban 3rd-person textbook/essay openers (e.g. 'Static image generators hand you...', 'Models often possess...', 'Independent evaluations show...').",
         "- STRICT BAN: Never write like an academic paper abstract or cite paper IDs (e.g. 'Paper 2611.xxx proves...', 'Recent findings in agentic training...', 'policy lacks interface competence', '#ArXiv'). Translate every insight into plain, punchy builder English with concrete receipts.",
         "- Write as one practitioner talking to another, not as a brand, PR, or news aggregator.",
         "- STRICT BAN: Never put external http:// or https:// URLs in the main post text on X or LinkedIn. Put any repo_url or source URL in \"reply_text\" instead.",

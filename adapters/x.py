@@ -1,8 +1,11 @@
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
+
+import requests
 
 from adapters.base import (
     AdapterError,
@@ -62,12 +65,91 @@ class XAdapter(PlatformAdapter):
                 "error": str(exc),
             }
 
-    def publish(self, payload: PublishPayload) -> PublishResult:
-        """Publish post to X via CDP composer automation.
+    def _official_api_token(self) -> str:
+        env_tok = settings.get_env("OMNIPOST_X_ACCESS_TOKEN").strip()
+        if env_tok:
+            return env_tok
+        cfg = settings.load()
+        x_cfg = cfg.get("platforms", {}).get("x", {})
+        if isinstance(x_cfg, dict):
+            return str(x_cfg.get("access_token") or x_cfg.get("api_bearer_token") or "").strip()
+        return ""
 
-        Every rendered card is passed through in order, up to the platform's
-        four-image cap. A single image keeps the original ``image=`` call path.
-        """
+    def _publish_official_api(self, payload: PublishPayload, token: str) -> PublishResult:
+        """Publish to X v2 API (`POST /2/tweets`) when OAuth 2.0 Bearer token is configured."""
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        try:
+            resp = requests.post(
+                "https://api.twitter.com/2/tweets",
+                headers=headers,
+                json={"text": payload.text},
+                timeout=30,
+            )
+            data = resp.json() if resp.content else {}
+            if resp.status_code not in (200, 201):
+                err = data.get("detail") or data.get("title") or f"HTTP {resp.status_code}"
+                return PublishResult(
+                    platform="x",
+                    success=False,
+                    verified=False,
+                    error=f"X API error: {err}",
+                    raw_response=data if isinstance(data, dict) else {"status": resp.status_code},
+                )
+            tweet_data = data.get("data") or {}
+            tweet_id = str(tweet_data.get("id") or "")
+            tweet_url = f"https://x.com/i/web/status/{tweet_id}" if tweet_id else None
+
+            reply_text = str((payload.extra_metadata or {}).get("reply_text") or "").strip()
+            if tweet_id and reply_text:
+                try:
+                    r_resp = requests.post(
+                        "https://api.twitter.com/2/tweets",
+                        headers=headers,
+                        json={"text": reply_text, "reply": {"in_reply_to_tweet_id": tweet_id}},
+                        timeout=20,
+                    )
+                    data["reply_posted"] = r_resp.status_code in (200, 201)
+                except Exception as exc:
+                    _LOG.warning("x_api_reply_failed: %s", exc)
+                    data["reply_posted"] = False
+
+            res_obj = PublishResult(
+                platform="x",
+                success=True,
+                post_id=tweet_id or None,
+                url=tweet_url,
+                verified=True,
+                raw_response=data if isinstance(data, dict) else {},
+            )
+            try:
+                from datetime import datetime, timezone
+                from scripts import ledger
+                now = datetime.now(timezone.utc)
+                st = ledger.load_state()
+                ledger.record_platform_status(
+                    st,
+                    date=now.strftime("%Y-%m-%d"),
+                    slot="manual",
+                    platform="x",
+                    result=res_obj,
+                    text=payload.text,
+                    auto_save=True,
+                )
+            except Exception:
+                pass
+            return res_obj
+        except Exception as exc:
+            return PublishResult(platform="x", success=False, verified=False, error=str(exc))
+
+    def publish(self, payload: PublishPayload) -> PublishResult:
+        """Publish post to X via official v2 API if configured, else CDP composer automation."""
+        token = self._official_api_token()
+        if token:
+            return self._publish_official_api(payload, token)
+
         browser.ensure_chrome()
         media_paths = [Path(path) for path in payload.media_paths[: self.capabilities.max_images]]
         try:

@@ -377,6 +377,16 @@ def format_linkedin(
 
     lines.extend(["", "#AIArchitecture #SystemDesign #SoftwareEngineering"])
     text = "\n".join(lines).strip()
+    if (clean_hl or clean_body) and len(text) < 500:
+        extra_beats = [
+            "Real-world engineering comes down to predictable state transitions, clear ownership boundaries, and measurable latency under load.",
+            "How are you handling reliability, observability, and failure isolation for this pattern in your own stack?",
+        ]
+        for beat in extra_beats:
+            if len(text) >= 500:
+                break
+            if beat not in text:
+                text = f"{text}\n\n{beat}"
     return fit("linkedin", text)
 
 

@@ -184,7 +184,9 @@ def _cmd_post(args: argparse.Namespace) -> int:
             swipe_items = [fallback_seed]
 
         candidate_items = _select_pillar_candidates(swipe_items, target_pillars)
-        print(f"  -> {len(candidate_items)}/{len(swipe_items)} intelligence candidates evaluated (pillars={target_pillars or 'any'}).")
+        recent_fps = generate.load_recent_topic_fingerprints(days=7)
+        candidate_items = generate.filter_unseen_items(candidate_items, recent_fps)
+        print(f"  -> {len(candidate_items)}/{len(swipe_items)} unseen intelligence candidates evaluated (pillars={target_pillars or 'any'}).")
         # Pick best item passing viral friction score
         topic_data = generate.generate_topic_from_items(
             kind="tech_insight",
@@ -336,14 +338,21 @@ def _cmd_post(args: argparse.Namespace) -> int:
             print(f"  -> [WARN] LinkedIn carousel PDF generation skipped ({exc}).")
 
     if repo_url:
-        for plat in ("x", "linkedin", "threads"):
-            draft_payload["platforms"][plat]["reply_text"] = f"Repo: {repo_url}"
+        reply_label = repurpose.extract_reply_text({"repo_url": repo_url})
+        if reply_label:
+            for plat in ("x", "linkedin", "threads"):
+                draft_payload["platforms"][plat]["reply_text"] = reply_label
 
     if draft_payload["platforms"]["bluesky"]["media"]:
         draft_payload["platforms"]["bluesky"]["alt_text"] = alt_text
 
-    # Save to active draft file
-    draft_file = ROOT / "drafts" / f"{today}_live.json"
+    # Save to active draft file (profile-isolated when --profile / OMNIPOST_PROFILE is set)
+    active_profile = (getattr(args, "profile", None) or os.environ.get("OMNIPOST_PROFILE") or "").strip()
+    if active_profile and active_profile != "default":
+        draft_dir = settings.data_dir("drafts", profile=active_profile)
+    else:
+        draft_dir = ROOT / "drafts"
+    draft_file = draft_dir / f"{today}_live.json"
     draft_file.parent.mkdir(parents=True, exist_ok=True)
     draft_file.write_text(json.dumps(draft_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -398,6 +407,75 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     """Run interactive setup wizard."""
     from scripts import wizard
     return wizard.main()
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    """Guided v4.0 onboarding: wizard + readiness check."""
+    from scripts import wizard
+    saved_argv = sys.argv[:]
+    new_argv = ["wizard.py"]
+    if getattr(args, "non_interactive", False) or not sys.stdin.isatty():
+        new_argv.append("--non-interactive")
+    if getattr(args, "profile", None):
+        new_argv.extend(["--profile", str(args.profile)])
+    try:
+        sys.argv = new_argv
+        rc = wizard.main() or 0
+    finally:
+        sys.argv = saved_argv
+    if rc != 0:
+        return rc
+    if getattr(args, "schedule", False):
+        return _cmd_schedule(argparse.Namespace(install=True, status=False))
+    return 0
+
+
+def _cmd_schedule(args: argparse.Namespace) -> int:
+    """Install or inspect silent OS-native scheduled tasks."""
+    import platform
+    import subprocess
+
+    system = platform.system().lower()
+    install = bool(getattr(args, "install", False))
+
+    if system == "windows":
+        ps1 = ROOT / "scripts" / "setup_scheduler.ps1"
+        if install:
+            res = subprocess.run(
+                ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+                check=False,
+            )
+            return res.returncode
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-ScheduledTask -TaskName 'OmniPost*' -ErrorAction SilentlyContinue | Select-Object TaskName,State"],
+            check=False,
+        )
+        return res.returncode
+
+    if system == "linux":
+        unit = ROOT / "systemd" / "omnipost.service"
+        if install:
+            print(f"[INFO] Install systemd unit from {unit} via: systemctl --user enable --now omnipost.service")
+            return 0
+        res = subprocess.run(["systemctl", "--user", "status", "omnipost.service"], check=False)
+        return 0 if res.returncode in (0, 3, 4) else res.returncode
+
+    print(f"[INFO] Schedule check ({system}): configure launchd/cron to run 'omnipost post'.")
+    return 0
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """Start the stdio JSON-RPC 2.0 MCP server."""
+    from omnipost import mcp_server
+    return mcp_server.serve_stdio()
+
+
+def _cmd_activate(args: argparse.Namespace) -> int:
+    """Activate a Polar.sh Pro/Agency license key."""
+    from omnipost import license as lic
+    res = lic.activate_license(args.key)
+    print(f"[OK] Activated {res.get('tier', 'pro').upper()} license (machine={res.get('machine_id')}).")
+    return 0
 
 
 def _cmd_browser(args: argparse.Namespace) -> int:
@@ -484,17 +562,28 @@ def _cmd_radar(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the root argument parser."""
+    profile_parent = argparse.ArgumentParser(add_help=False)
+    profile_parent.add_argument("--profile", help="Isolated workspace profile name under ~/.omnipost/profiles/<name>/")
+
     parser = argparse.ArgumentParser(
         prog="omnipost",
         description="Autonomous Multi-Platform Thought Leadership Engine for Builders.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        parents=[profile_parent],
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
+    # init (v4.0 primary onboarding)
+    p_init = subparsers.add_parser("init", parents=[profile_parent], help="Initialize OmniPost profile, credentials, and optional silent scheduler")
+    p_init.add_argument("--non-interactive", action="store_true", help="Use non-interactive defaults")
+    p_init.add_argument("--schedule", action="store_true", help="Also register OS-native silent scheduler")
+    p_init.set_defaults(func=_cmd_init)
+
     # post
-    p_post = subparsers.add_parser("post", help="Harvest, synthesize, and publish a post across platforms")
+    p_post = subparsers.add_parser("post", parents=[profile_parent], help="Harvest, synthesize, and publish a post across platforms")
     p_post.add_argument("--dry-run", action="store_true", help="Simulate generation and preview in terminal without publishing")
     p_post.add_argument("--topic", help="Custom topic, seed idea, or URL to synthesize into multi-platform posts")
+    p_post.add_argument("--repo", help="GitHub repository URL to capture screenshot and synthesize post")
     p_post.add_argument("--text", help="Uniform text to publish directly")
     p_post.add_argument("--draft", help="Path to draft JSON file to publish")
     p_post.add_argument("--slot", help="Time slot identifier (e.g. 13:00)")
@@ -504,9 +593,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_post.set_defaults(func=_cmd_post)
 
     # drop (alias for post)
-    p_drop = subparsers.add_parser("drop", help="Alias for 'post'")
+    p_drop = subparsers.add_parser("drop", parents=[profile_parent], help="Alias for 'post'")
     p_drop.add_argument("--dry-run", action="store_true")
     p_drop.add_argument("--topic")
+    p_drop.add_argument("--repo")
     p_drop.add_argument("--text")
     p_drop.add_argument("--draft")
     p_drop.add_argument("--slot")
@@ -515,39 +605,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_drop.add_argument("--force", action="store_true")
     p_drop.set_defaults(func=_cmd_post)
 
+    # schedule
+    p_sched = subparsers.add_parser("schedule", parents=[profile_parent], help="Install or inspect silent OS-native scheduled posting")
+    p_sched.add_argument("--install", action="store_true", help="Register silent OS scheduled tasks")
+    p_sched.add_argument("--status", action="store_true", help="Show scheduled task status")
+    p_sched.set_defaults(func=_cmd_schedule)
+
     # doctor
-    p_doc = subparsers.add_parser("doctor", help="Check system readiness, environment, and browser credentials")
+    p_doc = subparsers.add_parser("doctor", parents=[profile_parent], help="Check system readiness, environment, and browser credentials")
     p_doc.add_argument("--no-live", dest="live", action="store_false", help="Skip live network and CDP probes")
     p_doc.add_argument("--json", action="store_true", help="Output JSON results")
     p_doc.add_argument("--healthcheck", action="store_true", help="Exit code 1 if any check fails")
     p_doc.set_defaults(func=_cmd_doctor)
 
-    # setup
-    p_setup = subparsers.add_parser("setup", help="Interactive setup and credential onboarding wizard")
+    # mcp
+    p_mcp = subparsers.add_parser("mcp", parents=[profile_parent], help="Start stdio JSON-RPC 2.0 MCP server for AI coding agents")
+    p_mcp.set_defaults(func=_cmd_mcp)
+
+    # activate
+    p_act = subparsers.add_parser("activate", parents=[profile_parent], help="Activate a Polar.sh Pro or Agency license key")
+    p_act.add_argument("key", help="Polar license key")
+    p_act.set_defaults(func=_cmd_activate)
+
+    # setup (v3 backward-compatible alias)
+    p_setup = subparsers.add_parser("setup", parents=[profile_parent], help="Interactive setup and credential onboarding wizard")
     p_setup.set_defaults(func=_cmd_setup)
 
     # browser
-    p_browser = subparsers.add_parser("browser", help="Manage automation browser session and CDP port")
+    p_browser = subparsers.add_parser("browser", parents=[profile_parent], help="Manage automation browser session and CDP port")
     p_browser.add_argument("action", choices=["start", "status", "info", "close", "stop"], help="Browser action")
     p_browser.set_defaults(func=_cmd_browser)
 
     # plan
-    p_plan = subparsers.add_parser("plan", help="View or generate today's schedule plan")
+    p_plan = subparsers.add_parser("plan", parents=[profile_parent], help="View or generate today's schedule plan")
     p_plan.add_argument("--date", help="Target date YYYY-MM-DD")
     p_plan.add_argument("--make", "--make-plan", dest="make", action="store_true", help="Generate or regenerate the plan for date")
     p_plan.set_defaults(func=_cmd_plan)
 
     # daemon
-    p_daemon = subparsers.add_parser("daemon", help="Run the continuous scheduler autoposter service")
+    p_daemon = subparsers.add_parser("daemon", parents=[profile_parent], help="Run the continuous scheduler autoposter service")
     p_daemon.set_defaults(func=_cmd_daemon)
 
     # analytics
-    p_analytics = subparsers.add_parser("analytics", help="Collect real CDP metrics across profiles and sync winning hooks")
+    p_analytics = subparsers.add_parser("analytics", parents=[profile_parent], help="Collect real CDP metrics across profiles and sync winning hooks")
     p_analytics.add_argument("--no-sync", action="store_true", help="Print metrics without updating references/voice-samples.md")
     p_analytics.set_defaults(func=_cmd_analytics)
 
     # radar
-    p_radar = subparsers.add_parser("radar", help="Find trending AI/automation posts on X/Threads for manual reply/quote growth")
+    p_radar = subparsers.add_parser("radar", parents=[profile_parent], help="Find trending AI/automation posts on X/Threads for manual reply/quote growth")
     p_radar.add_argument("--limit", type=int, default=5, help="Number of opportunities per platform (default: 5)")
     p_radar.set_defaults(func=_cmd_radar)
 
@@ -558,8 +663,19 @@ def main(argv: list[str] | None = None) -> int:
     """CLI Entrypoint dispatcher."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    prev_profile = os.environ.get("OMNIPOST_PROFILE")
+    has_profile_override = bool(getattr(args, "profile", None))
+    if has_profile_override:
+        os.environ["OMNIPOST_PROFILE"] = str(args.profile).strip()
+    if getattr(args, "repo", None) and not getattr(args, "topic", None):
+        args.topic = args.repo
     if not hasattr(args, "func"):
         parser.print_help()
+        if has_profile_override:
+            if prev_profile is None:
+                os.environ.pop("OMNIPOST_PROFILE", None)
+            else:
+                os.environ["OMNIPOST_PROFILE"] = prev_profile
         return 0
     try:
         return args.func(args) or 0
@@ -569,6 +685,12 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"\n[ERROR] {exc}", file=sys.stderr)
         return 1
+    finally:
+        if has_profile_override:
+            if prev_profile is None:
+                os.environ.pop("OMNIPOST_PROFILE", None)
+            else:
+                os.environ["OMNIPOST_PROFILE"] = prev_profile
 
 
 if __name__ == "__main__":

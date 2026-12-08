@@ -152,18 +152,18 @@ class BlueskyAdapter(PlatformAdapter):
         cfg = settings.load()
         bsky_cfg = cfg.get("platforms", {}).get("bluesky", {})
 
-        # Resolve credentials: args > env vars > config.json
+        # Resolve credentials: args > env vars / profile .env > config.json
         self.identifier = (
             identifier
-            or os.environ.get("BSKY_IDENTIFIER")
+            or settings.get_env("BSKY_IDENTIFIER")
             or bsky_cfg.get("identifier", "")
         )
         env_var_name = bsky_cfg.get("app_password_env", "")
-        env_pass = os.environ.get(env_var_name) if env_var_name and env_var_name in os.environ else None
+        env_pass = settings.get_env(env_var_name) if env_var_name else ""
 
         self.app_password = (
             app_password
-            or os.environ.get("BSKY_APP_PASSWORD")
+            or settings.get_env("BSKY_APP_PASSWORD")
             or env_pass
             or bsky_cfg.get("app_password", "")
             or (env_var_name if env_var_name and not env_pass else "")

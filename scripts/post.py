@@ -253,49 +253,67 @@ def require_session(expect: str | None = None) -> dict:
 
 # ------------------------------------------------------------------ composer
 
-FOCUS_JS = r"""
-(() => {
-  const root = document.querySelector('[role="dialog"]');
+_FIND_COMPOSE_DIALOG_JS = r"""
+const findComposeDialog = () => {
+  const dialogs = [...document.querySelectorAll('[role="dialog"]')];
+  for (const d of dialogs) {
+    if (d.querySelector('[data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"]')) {
+      return d;
+    }
+  }
+  return null;
+};
+const findComposeEditor = (root) => root
+  ? (root.querySelector('[data-testid="tweetTextarea_0"]') || root.querySelector('[role="textbox"][contenteditable="true"]'))
+  : null;
+"""
+
+FOCUS_JS = f"""
+(() => {{
+{_FIND_COMPOSE_DIALOG_JS}
+  const root = findComposeDialog();
   if (!root) return 'no-editor';
-  const el = root.querySelector('[data-testid="tweetTextarea_0"]');
+  const el = findComposeEditor(root);
   if (!el) return 'no-editor';
   el.focus();
-  try {
+  try {{
     const r = document.createRange();
     r.selectNodeContents(el);
     const s = getSelection(); s.removeAllRanges(); s.addRange(r);
-  } catch (e) {}
+  }} catch (e) {{}}
   return 'focused:' + (document.activeElement === el);
-})()
+}})()
 """
 
-COMPOSE_READY_JS = r"""
-(() => {
-  const root = document.querySelector('[role="dialog"]');
-  if (!root) return 'no-dialog';
-  return root.querySelector('[data-testid="tweetTextarea_0"]') ? 'ready' : 'no-editor';
-})()
+COMPOSE_READY_JS = f"""
+(() => {{
+{_FIND_COMPOSE_DIALOG_JS}
+  const dialogs = document.querySelectorAll('[role="dialog"]');
+  if (!dialogs.length) return 'no-dialog';
+  return findComposeDialog() ? 'ready' : 'no-editor';
+}})()
 """
 
-COMPOSE_STATE_JS = r"""
-(() => {
-  const root = document.querySelector('[role="dialog"]');
+COMPOSE_STATE_JS = f"""
+(() => {{
+{_FIND_COMPOSE_DIALOG_JS}
+  const root = findComposeDialog();
   const btn = root ? (root.querySelector('[data-testid="tweetButton"]')
     || root.querySelector('button[data-testid*="tweetButton"]')
     || root.querySelector('div[role="button"][data-testid*="tweetButton"]')) : null;
-  const ed  = root ? root.querySelector('[data-testid="tweetTextarea_0"]') : null;
+  const ed  = findComposeEditor(root);
   const toast = document.querySelector('[data-testid="toast"]');
   const txt = document.body ? document.body.innerText : '';
   const imgs = root
     ? [...root.querySelectorAll('[data-testid="attachments"] img, img[src^="blob:"]')]
     : [];
-  const previews = (() => {
+  const previews = (() => {{
     if (!root) return 0;
     const tagged = root.querySelectorAll('[data-testid="attachedImage"]').length;
     return tagged || imgs.length;
-  })();
+  }})();
   const decoded = imgs.filter(i => i.naturalWidth > 0).length;
-  return JSON.stringify({
+  return JSON.stringify({{
     has_editor: !!ed,
     editor_text: ed ? (ed.innerText || '') : '',
     btn_found: !!btn,
@@ -305,13 +323,13 @@ COMPOSE_STATE_JS = r"""
     // decoded preview is the only usable "upload finished" signal. Upgrade to
     // a Network.responseReceived check if a post ever ships without its media.
     uploading: imgs.length > 0 && decoded < imgs.length,
-    toast: toast ? (toast.innerText || '').replace(/\n/g,' ').slice(0,160) : null,
+    toast: toast ? (toast.innerText || '').replace(/\\n/g,' ').slice(0,160) : null,
     modal_open: !!document.querySelector('[aria-labelledby="modal-header"]'),
     sent: /Your post was sent/i.test(txt),
-    error: (((toast ? toast.innerText : '') + ' ' + (document.querySelector('[aria-labelledby="modal-header"]')?.innerText || '')).match(/(Something went wrong|Whoops|Try again|exceeded|too long)[^\n]{0,90}/i)||[''])[0].trim(),
+    error: (((toast ? toast.innerText : '') + ' ' + (document.querySelector('[aria-labelledby="modal-header"]')?.innerText || '')).match(/(Something went wrong|Whoops|Try again|exceeded|too long)[^\\n]{{0,90}}/i)||[''])[0].trim(),
     url: location.href,
-  });
-})()
+  }});
+}})()
 """
 
 
@@ -333,7 +351,7 @@ async def _insert_text(page: Session, text: str) -> str:
     return json.loads(await page.eval(COMPOSE_STATE_JS)).get("editor_text", "")
 
 
-ATTACH_POLLS = 30
+ATTACH_POLLS = 60
 ATTACH_POLL_INTERVAL = 1.0
 
 
@@ -377,17 +395,18 @@ async def _click_post(page: Session) -> str:
         await asyncio.sleep(0.5)
         st = json.loads(await page.eval(COMPOSE_STATE_JS))
         if st.get("btn_disabled") is False:
-            pos_js = """
-            (() => {
-                const root = document.querySelector('[role="dialog"]');
+            pos_js = f"""
+            (() => {{
+{_FIND_COMPOSE_DIALOG_JS}
+                const root = findComposeDialog();
                 if (!root) return null;
                 const btn = root.querySelector('[data-testid="tweetButton"]')
                     || root.querySelector('button[data-testid*="tweetButton"]')
                     || root.querySelector('div[role="button"][data-testid*="tweetButton"]');
                 if (!btn) return null;
                 const r = btn.getBoundingClientRect();
-                return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
-            })()
+                return {{x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)}};
+            }})()
             """
             pos = await page.eval(pos_js)
             if not (pos and isinstance(pos, dict)):
@@ -396,7 +415,7 @@ async def _click_post(page: Session) -> str:
             await page.send("Input.dispatchMouseEvent", type="mousePressed", x=pos["x"], y=pos["y"], button="left", clickCount=1)
             await asyncio.sleep(0.1)
             await page.send("Input.dispatchMouseEvent", type="mouseReleased", x=pos["x"], y=pos["y"], button="left", clickCount=1)
-            await page.eval("(() => { const root = document.querySelector('[role=\"dialog\"]'); if (!root) return; const b = root.querySelector('[data-testid=\"tweetButton\"]') || root.querySelector('button[data-testid*=\"tweetButton\"]') || root.querySelector('div[role=\"button\"][data-testid*=\"tweetButton\"]'); if (b) b.click(); })()")
+            await page.eval(f"(() => {{ {_FIND_COMPOSE_DIALOG_JS} const root = findComposeDialog(); if (!root) return; const b = root.querySelector('[data-testid=\"tweetButton\"]') || root.querySelector('button[data-testid*=\"tweetButton\"]') || root.querySelector('div[role=\"button\"][data-testid*=\"tweetButton\"]'); if (b) b.click(); }})()")
             return "clicked"
 
     return "button never enabled"
@@ -531,6 +550,10 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
     browser.ensure_chrome()
     page = await _open("https://x.com/compose/post")
     try:
+        try:
+            await page.send("Page.bringToFront")
+        except Exception:
+            pass
         await browser.settle_page(page, settle)
         info = await wait_login(page)
         if not info.get("logged_in"):
@@ -550,22 +573,30 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
                 break
             await asyncio.sleep(0.5)
         if ready != "ready":
-            # Cold browser loads can drop the /compose/post modal on first mount;
-            # click the side-nav compose trigger or re-navigate once before failing.
+            # Cold background loads can leave /compose/post in an unhydrated
+            # dialog skeleton; navigate to /home, bring tab to front, and click
+            # the side-nav compose trigger cleanly.
+            try:
+                await page.send("Page.bringToFront")
+            except Exception:
+                pass
+            await page.send("Page.navigate", url="https://x.com/home")
+            await browser.settle_page(page, settle)
             await page.eval(
                 "document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]')?.click()"
             )
-            await asyncio.sleep(1.0)
-            ready = await page.eval(COMPOSE_READY_JS)
-            if ready != "ready":
-                await page.send("Page.navigate", url="https://x.com/compose/post")
-                await browser.settle_page(page, settle)
-                for _ in range(20):
-                    ready = await page.eval(COMPOSE_READY_JS)
-                    if ready == "ready":
-                        break
-                    await asyncio.sleep(0.5)
+            for _ in range(24):
+                ready = await page.eval(COMPOSE_READY_JS)
+                if ready == "ready":
+                    break
+                await asyncio.sleep(0.5)
         if ready != "ready":
+            try:
+                SHOTS.mkdir(parents=True, exist_ok=True)
+                sdata = await page.send("Page.captureScreenshot", format="png")
+                (SHOTS / "x_no_editor.png").write_bytes(base64.b64decode(sdata["data"]))
+            except Exception:
+                pass
             return {"error": f"X compose dialog not ready: {ready}",
                     "url": await page.eval("location.href")}
 
