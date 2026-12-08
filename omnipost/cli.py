@@ -160,7 +160,11 @@ def _cmd_post(args: argparse.Namespace) -> int:
                 res_data = research.collect(hours=36, skip=("x", "reddit"))
                 swipe_items = res_data.get("items", [])
                 if swipe_items:
-                    swipe_path = research.SWIPE / f"{today}.json"
+                    swipe_path = (
+                        ROOT / "swipe" / f"{today}.json"
+                        if ROOT != Path(__file__).resolve().parent.parent
+                        else settings.data_dir("swipe") / f"{today}.json"
+                    )
                     swipe_path.parent.mkdir(parents=True, exist_ok=True)
                     swipe_path.write_text(json.dumps(res_data, indent=2, ensure_ascii=False), encoding="utf-8")
                     print(f"  -> Harvested {len(swipe_items)} intelligence candidates from feeds.")
@@ -305,7 +309,12 @@ def _cmd_post(args: argparse.Namespace) -> int:
         try:
             from render.infocard import create_infocard
             infocard_body = "\n".join(f"• {p}" for p in points[:3]) if points else body[:280]
-            infocard_out = ROOT / "scratch" / "infocards" / f"card_{today}_{slot_tag}.png"
+            scratch_base = (
+                ROOT / "scratch"
+                if ROOT != Path(__file__).resolve().parent.parent
+                else settings.data_dir("scratch")
+            )
+            infocard_out = scratch_base / "infocards" / f"card_{today}_{slot_tag}.png"
             card_path = create_infocard(
                 title=headline,
                 body=infocard_body,
@@ -323,7 +332,12 @@ def _cmd_post(args: argparse.Namespace) -> int:
         try:
             from render.carousel import create_carousel_pdf, generate_standard_slides
             slides = generate_standard_slides(topic_data=topic_data, author=author_handle)
-            carousel_out = ROOT / "scratch" / "carousels" / f"carousel_{today}_{slot_tag}.pdf"
+            scratch_base = (
+                ROOT / "scratch"
+                if ROOT != Path(__file__).resolve().parent.parent
+                else settings.data_dir("scratch")
+            )
+            carousel_out = scratch_base / "carousels" / f"carousel_{today}_{slot_tag}.pdf"
             pdf_path = create_carousel_pdf(
                 slides=slides,
                 title=headline,
@@ -346,12 +360,14 @@ def _cmd_post(args: argparse.Namespace) -> int:
     if draft_payload["platforms"]["bluesky"]["media"]:
         draft_payload["platforms"]["bluesky"]["alt_text"] = alt_text
 
-    # Save to active draft file (profile-isolated when --profile / OMNIPOST_PROFILE is set)
+    # Save to active draft file (profile-isolated or ~/.omnipost when installed)
     active_profile = (getattr(args, "profile", None) or os.environ.get("OMNIPOST_PROFILE") or "").strip()
     if active_profile and active_profile != "default":
         draft_dir = settings.data_dir("drafts", profile=active_profile)
-    else:
+    elif ROOT != Path(__file__).resolve().parent.parent:
         draft_dir = ROOT / "drafts"
+    else:
+        draft_dir = settings.data_dir("drafts")
     draft_file = draft_dir / f"{today}_live.json"
     draft_file.parent.mkdir(parents=True, exist_ok=True)
     draft_file.write_text(json.dumps(draft_payload, indent=2, ensure_ascii=False), encoding="utf-8")

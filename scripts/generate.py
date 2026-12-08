@@ -601,50 +601,66 @@ def generate_topic_from_items(
         )
         raise NoRelevantTopic(f"no_relevant_items: {details}")
 
-    source_item = accepted[0][0]
-    pillar = str(source_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
-    repo_url = str(source_item.get("repo_url") or source_item.get("url") or "").strip()
+    last_rejected: TopicRejected | None = None
+    for source_item, _res in accepted[:5]:
+        pillar = str(source_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
+        repo_url = str(source_item.get("repo_url") or source_item.get("url") or "").strip()
 
-    if use_llm:
+        if use_llm:
+            try:
+                from scripts.llm import generate_topic_with_llm
+
+                ok, topic = generate_topic_with_llm(
+                    items=[source_item],
+                    kind=kind,
+                    voice_profile=voice_profile,
+                    rhetorical_move=rhetorical_move,
+                    revise_feedback=revise_feedback,
+                    pillar=pillar,
+                )
+            except Exception:
+                ok, topic = False, None
+
+            if ok and isinstance(topic, dict):
+                _sanitize_takeaway(topic)
+                if not topic.get("pillar"):
+                    topic["pillar"] = pillar
+                if repo_url and not topic.get("repo_url"):
+                    topic["repo_url"] = repo_url
+                if not topic.get("reply_text"):
+                    reply = extract_reply_text({"repo_url": topic.get("repo_url"), "url": source_item.get("url")})
+                    if reply:
+                        topic["reply_text"] = reply
+                if not topic.get("alt_text"):
+                    topic["alt_text"] = build_alt_text(topic)
+                if _topic_is_relevant(topic, voice_profile):
+                    try:
+                        return _ensure_carousel_integrity(topic, kind)
+                    except TopicRejected as exc:
+                        last_rejected = exc
+
         try:
-            from scripts.llm import generate_topic_with_llm
-
-            ok, topic = generate_topic_with_llm(
-                items=[source_item],
-                kind=kind,
-                voice_profile=voice_profile,
-                rhetorical_move=rhetorical_move,
-                revise_feedback=revise_feedback,
-                pillar=pillar,
-            )
-        except Exception:
-            ok, topic = False, None
-
-        if ok and isinstance(topic, dict):
+            topic = generate_heuristic_topic(kind, [source_item], slot=slot, date_str=date_str)
             _sanitize_takeaway(topic)
-            if not topic.get("pillar"):
-                topic["pillar"] = pillar
-            if repo_url and not topic.get("repo_url"):
-                topic["repo_url"] = repo_url
-            if not topic.get("reply_text"):
-                reply = extract_reply_text({"repo_url": topic.get("repo_url"), "url": source_item.get("url")})
-                if reply:
-                    topic["reply_text"] = reply
-            if not topic.get("alt_text"):
-                topic["alt_text"] = build_alt_text(topic)
-            if _topic_is_relevant(topic, voice_profile):
-                return _ensure_carousel_integrity(topic, kind)
+            if not _topic_is_relevant(topic, voice_profile):
+                raise TopicRejected("off_topic_topic", source_item)
+            return _ensure_carousel_integrity(topic, kind)
+        except TopicRejected as exc:
+            last_rejected = exc
+            continue
 
-    topic = generate_heuristic_topic(kind, [source_item], slot=slot, date_str=date_str)
-    _sanitize_takeaway(topic)
-    if not _topic_is_relevant(topic, voice_profile):
-        raise TopicRejected("off_topic_topic", source_item)
-    return _ensure_carousel_integrity(topic, kind)
+    assert last_rejected is not None
+    raise last_rejected
 
 
 def load_daily_swipe(date_str: str) -> list[dict[str, Any]]:
     """Loads swipe items collected for the specified date."""
     swipe_file = ROOT / "swipe" / f"{date_str}.json"
+    if not swipe_file.exists():
+        from scripts import settings as _settings
+        alt_swipe = _settings.data_dir("swipe") / f"{date_str}.json"
+        if alt_swipe.exists():
+            swipe_file = alt_swipe
     if not swipe_file.exists():
         return []
     try:
