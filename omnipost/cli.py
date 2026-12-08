@@ -451,7 +451,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             py_exe = Path(sys.executable)
             pyw_exe = py_exe.with_name("pythonw.exe")
             exec_exe = str(pyw_exe if pyw_exe.exists() else py_exe)
-            work_dir = _settings.resolve_paths()["root"]
+            work_dir = Path.home() / ".omnipost"
             work_dir.mkdir(parents=True, exist_ok=True)
             ps_cmd = (
                 f"$S = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "

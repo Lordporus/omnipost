@@ -230,10 +230,12 @@ def resolve_paths(profile: str | None = None) -> dict[str, Path]:
         base = ROOT
     elif (Path.cwd() / "config.json").exists():
         base = Path.cwd()
+    elif (home() / ".omnipost" / "config.json").exists():
+        base = home() / ".omnipost"
     elif (ROOT / "scripts").exists() and (ROOT / "config.example.json").exists():
         base = ROOT
     else:
-        base = Path.cwd()
+        base = home() / ".omnipost" if (home() / ".omnipost").exists() else Path.cwd()
 
     config_p = CONFIG_PATH if CONFIG_PATH != _DEFAULT_CONFIG_PATH else base / "config.json"
     state_p = STATE_PATH if STATE_PATH != _DEFAULT_STATE_PATH else base / "state.json"
