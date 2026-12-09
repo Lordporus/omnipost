@@ -505,12 +505,14 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
     """Start the stdio JSON-RPC 2.0 MCP server."""
+    from omnipost import license as lic
     from omnipost import mcp_server
+    lic.enforce_tier("pro")
     return mcp_server.serve_stdio()
 
 
 def _cmd_activate(args: argparse.Namespace) -> int:
-    """Activate a Polar.sh Pro/Agency license key."""
+    """Activate a Pro/Agency license key (Gumroad or Polar.sh)."""
     from omnipost import license as lic
     res = lic.activate_license(args.key)
     print(f"[OK] Activated {res.get('tier', 'pro').upper()} license (machine={res.get('machine_id')}).")
@@ -662,8 +664,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.set_defaults(func=_cmd_mcp)
 
     # activate
-    p_act = subparsers.add_parser("activate", parents=[profile_parent], help="Activate a Polar.sh Pro or Agency license key")
-    p_act.add_argument("key", help="Polar license key")
+    p_act = subparsers.add_parser("activate", parents=[profile_parent], help="Activate a Pro or Agency license key (Gumroad or Polar.sh)")
+    p_act.add_argument("key", help="License key")
     p_act.set_defaults(func=_cmd_activate)
 
     # setup (v3 backward-compatible alias)
@@ -703,9 +705,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     prev_profile = os.environ.get("OMNIPOST_PROFILE")
-    has_profile_override = bool(getattr(args, "profile", None))
+    profile_arg = str(getattr(args, "profile", None) or "").strip()
+    has_profile_override = bool(profile_arg)
     if has_profile_override:
-        os.environ["OMNIPOST_PROFILE"] = str(args.profile).strip()
+        os.environ["OMNIPOST_PROFILE"] = profile_arg
     if getattr(args, "repo", None) and not getattr(args, "topic", None):
         args.topic = args.repo
     if not hasattr(args, "func"):
@@ -717,6 +720,13 @@ def main(argv: list[str] | None = None) -> int:
                 os.environ["OMNIPOST_PROFILE"] = prev_profile
         return 0
     try:
+        if (
+            profile_arg
+            and profile_arg.lower() != "default"
+            and getattr(args, "command", None) not in ("init", "activate", "doctor")
+        ):
+            from omnipost import license as lic
+            lic.enforce_tier("pro")
         return args.func(args) or 0
     except KeyboardInterrupt:
         print("\n[CANCELLED] Operation aborted by user.")

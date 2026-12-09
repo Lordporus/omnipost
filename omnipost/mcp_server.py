@@ -363,6 +363,8 @@ def handle_request(req: dict[str, Any], stderr=None) -> dict[str, Any] | None:
 
 def serve_stdio(stdin=None, stdout=None, stderr=None) -> int:
     """Run the stdio JSON-RPC 2.0 loop."""
+    from omnipost.license import enforce_tier
+    enforce_tier("pro")
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
     for raw_line in in_stream:

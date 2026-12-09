@@ -71,6 +71,9 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.delenv("OMNIPOST_POLAR_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("POLAR_ORGANIZATION_ID", raising=False)
+    monkeypatch.delenv("OMNIPOST_GUMROAD_PRODUCT_ID", raising=False)
+    monkeypatch.delenv("OMNIPOST_GUMROAD_PERMALINK", raising=False)
+    monkeypatch.delenv("OMNIPOST_LICENSE_BYPASS", raising=False)
     return tmp_path
 
 
@@ -269,9 +272,12 @@ class TestActivateLicense:
 
         monkeypatch.setattr(urllib.request, "urlopen", boom)
         monkeypatch.setattr(license_mod, "DEFAULT_POLAR_ORGANIZATION_ID", "")
+        monkeypatch.setattr(license_mod, "DEFAULT_GUMROAD_PRODUCT_PERMALINK", "")
 
         with pytest.raises(LicenseError):
             activate_license("OMNI-VALID-KEY")
+        with pytest.raises(LicenseError, match="organization_id"):
+            activate_license("OMNI-VALID-KEY", organization_id="")
         assert not get_license_path().exists()
 
     def test_activate_http_403_device_limit_does_not_overwrite_cache(
@@ -883,3 +889,160 @@ class TestTierGatingAndPhase1Boundary:
         ns = parser.parse_args(["doctor", "--no-live"])
         assert ns.command == "doctor"
         assert ns.live is False
+
+
+class TestGumroadActivationAndTierGating:
+    def test_gumroad_activate_pro_default_permalink_and_offline_grace(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(license_mod, "DEFAULT_POLAR_ORGANIZATION_ID", "")
+        captured: dict[str, Any] = {}
+
+        def fake_urlopen(req: urllib.request.Request, timeout: float = 0) -> _FakeHTTPResponse:
+            captured["url"] = req.full_url
+            captured["body"] = req.data.decode("utf-8")
+            return _FakeHTTPResponse(
+                {
+                    "success": True,
+                    "uses": 1,
+                    "purchase": {
+                        "id": "gum-sale-pro-1",
+                        "product_name": "OmniPost Pro",
+                        "variants": "(Pro)",
+                        "refunded": False,
+                        "chargebacked": False,
+                        "disputed": False,
+                    },
+                }
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        record = activate_license("GUM-PRO-KEY-1234")
+
+        assert captured["url"] == license_mod.GUMROAD_VERIFY_URL
+        assert "license_key=GUM-PRO-KEY-1234" in captured["body"]
+        assert "product_permalink=omnipost-pro" in captured["body"]
+        assert "increment_uses_count=true" in captured["body"]
+        assert record["provider"] == "gumroad"
+        assert record["tier"] == "pro"
+        assert record["device_limit"] == 2
+        assert record["activation_id"] == "gum-sale-pro-1"
+        assert get_license_tier() == "pro"
+        assert get_license_status()["grace_remaining_days"] > 13.0
+
+    @pytest.mark.parametrize("variant", ["(Agency)", "Done-For-You"])
+    def test_gumroad_activate_agency_and_done_for_you_variants(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, variant: str
+    ) -> None:
+        monkeypatch.setattr(license_mod, "DEFAULT_POLAR_ORGANIZATION_ID", "")
+        monkeypatch.setenv("OMNIPOST_GUMROAD_PRODUCT_ID", "prod_gum_123")
+        captured: dict[str, Any] = {}
+
+        def fake_urlopen(req: urllib.request.Request, timeout: float = 0) -> _FakeHTTPResponse:
+            captured["body"] = req.data.decode("utf-8")
+            return _FakeHTTPResponse(
+                {
+                    "success": True,
+                    "uses": 5,
+                    "purchase": {
+                        "id": "gum-sale-ag-1",
+                        "product_name": "OmniPost",
+                        "variants": variant,
+                        "refunded": False,
+                        "chargebacked": False,
+                        "disputed": False,
+                    },
+                }
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        record = activate_license("GUM-AG-KEY")
+        assert "product_id=prod_gum_123" in captured["body"]
+        assert record["tier"] == "agency"
+        assert record["device_limit"] == 5
+
+    @pytest.mark.parametrize("bad_flag", ["refunded", "chargebacked", "disputed"])
+    def test_gumroad_rejects_refunded_chargebacked_disputed(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, bad_flag: str
+    ) -> None:
+        monkeypatch.setattr(license_mod, "DEFAULT_POLAR_ORGANIZATION_ID", "")
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=0: _FakeHTTPResponse(
+                {
+                    "success": True,
+                    "uses": 1,
+                    "purchase": {
+                        "id": "gum-bad-1",
+                        "product_name": "OmniPost Pro",
+                        bad_flag: True,
+                    },
+                }
+            ),
+        )
+        with pytest.raises(LicenseError, match=bad_flag):
+            activate_license("GUM-REVOKED-KEY")
+        assert not get_license_path().exists()
+
+    def test_gumroad_rejects_device_limit_exceeded_and_success_false(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(license_mod, "DEFAULT_POLAR_ORGANIZATION_ID", "")
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=0: _FakeHTTPResponse(
+                {
+                    "success": True,
+                    "uses": 3,
+                    "purchase": {"id": "gum-over-pro", "variants": "(Pro)"},
+                }
+            ),
+        )
+        with pytest.raises(LicenseError, match="limit exceeded"):
+            activate_license("GUM-OVER-PRO")
+
+        monkeypatch.setattr(
+            urllib.request,
+            "urlopen",
+            lambda req, timeout=0: _FakeHTTPResponse(
+                {"success": False, "message": "That license does not exist."}
+            ),
+        )
+        with pytest.raises(LicenseError, match="does not exist"):
+            activate_license("GUM-INVALID")
+
+    def test_mcp_and_named_profile_require_pro_tier_unless_bypassed(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+        import omnipost.cli as cli_mod
+        from omnipost import mcp_server
+
+        # 1. Free tier blocks serve_stdio and cli mcp
+        with pytest.raises(LicenseError, match="Pro tier"):
+            mcp_server.serve_stdio(stdin=io.StringIO(""), stdout=io.StringIO())
+        assert cli_mod.main(["mcp"]) == 1
+
+        # 2. Free tier blocks named --profile for gated commands (e.g. post, schedule)
+        assert cli_mod.main(["post", "--profile", "client_a", "--dry-run"]) == 1
+        assert cli_mod.main(["schedule", "--profile", "client_a", "--status"]) == 1
+
+        # 3. Free tier allows init/doctor/activate even with --profile, and allows --profile default
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("scripts.doctor.main", lambda argv: 0)
+            assert cli_mod.main(["doctor", "--profile", "client_a", "--no-live"]) == 0
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("scripts.wizard.main", lambda *a, **kw: 0)
+            assert cli_mod.main(["init", "--profile", "client_a", "--non-interactive"]) == 0
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("scripts.publish_now.main_with_args", lambda **kw: 0)
+            assert cli_mod.main(["post", "--profile", "default", "--text", "hi", "--dry-run"]) == 0
+
+        # 4. OMNIPOST_LICENSE_BYPASS=1 unlocks mcp & named --profile
+        monkeypatch.setenv("OMNIPOST_LICENSE_BYPASS", "1")
+        assert mcp_server.serve_stdio(stdin=io.StringIO(""), stdout=io.StringIO()) == 0
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("scripts.publish_now.main_with_args", lambda **kw: 0)
+            assert cli_mod.main(["post", "--profile", "client_a", "--text", "hi", "--dry-run"]) == 0

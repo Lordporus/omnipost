@@ -380,6 +380,19 @@ FOCUS_EDITOR_JS = r"""
 })()
 """
 
+SHARE_COMPOSE_OPEN_JS = r"""
+(() => {
+  const dlg = document.querySelector('dialog[data-testid="dialog"]');
+  if (dlg && (dlg.getAttribute('data-sdui-screen') || '').includes('ShareCompose')) {
+    return true;
+  }
+  return Boolean(
+    document.querySelector('[data-sdui-screen*="ShareCompose"]')
+    || (dlg && dlg.querySelector('[data-sdui-screen*="ShareCompose"]'))
+  );
+})()
+"""
+
 
 SUBMIT_POST_JS = r"""
 (() => {
@@ -830,6 +843,8 @@ class LinkedInAdapter(PlatformAdapter):
         page: Session,
         attempts: int = 60,
         interval: float = 0.5,
+        extra_settle: float = 2.0,
+        extra_attempts: int = 10,
     ) -> str:
         """Poll for a visible, enabled, focused composer editor."""
         last_status = "no_dialog"
@@ -844,6 +859,29 @@ class LinkedInAdapter(PlatformAdapter):
             last_status = _focus_status(raw)
             if last_status == "focused":
                 return last_status
+
+        if last_status == "no_editor" and extra_attempts > 0:
+            try:
+                share_compose_open = bool(await page.eval(SHARE_COMPOSE_OPEN_JS))
+            except (CDPError, OSError, asyncio.TimeoutError):
+                share_compose_open = False
+            if share_compose_open:
+                try:
+                    await page.send("Page.bringToFront")
+                except Exception:
+                    pass
+                await asyncio.sleep(extra_settle)
+                for _ in range(extra_attempts):
+                    try:
+                        raw = await page.eval(FOCUS_EDITOR_JS)
+                    except (CDPError, OSError, asyncio.TimeoutError) as exc:
+                        last_status = f"eval_error:{exc}"
+                    else:
+                        last_status = _focus_status(raw)
+                        if last_status == "focused":
+                            return last_status
+                    await asyncio.sleep(interval)
+
         return last_status
 
     async def _async_publish(self, payload: PublishPayload) -> PublishResult:
@@ -859,6 +897,10 @@ class LinkedInAdapter(PlatformAdapter):
         browser.ensure_chrome()
         page = await self._open_stealth("https://www.linkedin.com/feed/")
         try:
+            try:
+                await page.send("Page.bringToFront")
+            except Exception:
+                pass
             await browser.settle_page(page, 4.0)
 
             trigger = await self._trigger_composer(page)

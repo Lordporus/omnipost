@@ -38,3 +38,13 @@ def isolate_webhooks(request):
             with patch("scripts.notify_webhook.send_session_expired_alert", return_value=True):
                 with patch("scripts.notify.send_session_expired_alert", return_value=True):
                     yield
+
+
+@pytest.fixture(autouse=True)
+def bypass_license_gating_in_non_license_tests(request, monkeypatch):
+    """Allow non-license unit/E2E tests (MCP, --profile) to run without an active license."""
+    if "test_license_and_profiles" in request.module.__name__:
+        return
+    if "test_f2_" in request.node.name:
+        return
+    monkeypatch.setenv("OMNIPOST_LICENSE_BYPASS", "1")

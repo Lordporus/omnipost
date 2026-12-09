@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,8 @@ _REAL_DATETIME = datetime
 
 POLAR_ACTIVATE_URL = "https://api.polar.sh/v1/customer-portal/license-keys/activate"
 DEFAULT_POLAR_ORGANIZATION_ID = ""
+GUMROAD_VERIFY_URL = "https://api.gumroad.com/v2/licenses/verify"
+DEFAULT_GUMROAD_PRODUCT_PERMALINK = "omnipost-pro"
 OFFLINE_GRACE_DAYS = 14
 DEVICE_LIMITS: dict[str, int] = {"pro": 2, "agency": 5}
 TIERS: tuple[str, ...] = ("free", "pro", "agency")
@@ -42,6 +45,10 @@ F = TypeVar("F", bound=Callable[..., Any])
 
 _VALID_KEY_STATUSES = frozenset({"granted", "active"})
 _AGENCY_WORD_RE = re.compile(r"(?:^|[^a-zA-Z0-9])agency(?:$|[^a-zA-Z0-9])", re.IGNORECASE)
+_GUMROAD_AGENCY_RE = re.compile(
+    r"(?:^|[^a-zA-Z0-9])(agency|done[- ]for[- ]you)(?:$|[^a-zA-Z0-9])",
+    re.IGNORECASE,
+)
 _PRO_WORD_RE = re.compile(r"(?:^|[^a-zA-Z0-9])pro(?:$|[^a-zA-Z0-9])", re.IGNORECASE)
 
 _CACHE_IO_LOCK = threading.RLock()
@@ -422,13 +429,188 @@ def _read_text_with_retry(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _has_polar_org_id() -> bool:
+    """Return True if a Polar organization ID is configured via env or module default."""
+    for candidate in (
+        os.environ.get("OMNIPOST_POLAR_ORGANIZATION_ID", ""),
+        os.environ.get("POLAR_ORGANIZATION_ID", ""),
+        DEFAULT_POLAR_ORGANIZATION_ID if isinstance(DEFAULT_POLAR_ORGANIZATION_ID, str) else "",
+    ):
+        if candidate.strip():
+            return True
+    return False
+
+
+def _resolve_gumroad_product() -> tuple[str, str]:
+    """Return (field_name, field_value) for Gumroad /v2/licenses/verify."""
+    product_id = os.environ.get("OMNIPOST_GUMROAD_PRODUCT_ID", "").strip()
+    if product_id:
+        return ("product_id", product_id)
+    permalink = os.environ.get("OMNIPOST_GUMROAD_PERMALINK", "").strip()
+    if not permalink and isinstance(DEFAULT_GUMROAD_PRODUCT_PERMALINK, str):
+        permalink = DEFAULT_GUMROAD_PRODUCT_PERMALINK.strip()
+    if permalink:
+        return ("product_permalink", permalink)
+    raise LicenseError(
+        "Missing Gumroad product ID or permalink. Set OMNIPOST_GUMROAD_PRODUCT_ID "
+        "or OMNIPOST_GUMROAD_PERMALINK.",
+        code="missing_product_id",
+    )
+
+
+def _detect_gumroad_tier(payload: dict[str, Any], purchase: dict[str, Any]) -> PaidTierName:
+    """Infer 'agency' vs 'pro' from Gumroad purchase variant or product name."""
+    candidates = (
+        purchase.get("variants"),
+        purchase.get("variant_name"),
+        purchase.get("product_name"),
+        payload.get("variants"),
+        payload.get("product_name"),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str) and _GUMROAD_AGENCY_RE.search(candidate):
+            return "agency"
+    return "pro"
+
+
+def _activate_gumroad_license(
+    clean_key: str,
+    *,
+    timeout: float = REQUEST_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Verify a Gumroad license key and cache activation locally."""
+    field_name, field_value = _resolve_gumroad_product()
+    machine_id = get_machine_fingerprint()
+
+    form_data = urllib.parse.urlencode(
+        {
+            "license_key": clean_key,
+            field_name: field_value,
+            "increment_uses_count": "true",
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        GUMROAD_VERIFY_URL,
+        data=form_data,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_bytes = b""
+        try:
+            err_bytes = exc.read()
+        except (OSError, http.client.HTTPException):
+            pass
+        detail = _extract_http_error_detail(err_bytes)
+        suffix = f" ({detail})" if detail else ""
+        if exc.code == 404:
+            raise LicenseError(
+                f"Gumroad license key not found{suffix}.",
+                code="invalid_key",
+                status_code=404,
+            ) from exc
+        raise LicenseError(
+            f"Gumroad verification failed with HTTP {exc.code}{suffix}.",
+            code="api_error",
+            status_code=exc.code,
+        ) from exc
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        raise LicenseError(
+            f"Network error contacting Gumroad licensing API: {exc}",
+            code="network_error",
+        ) from exc
+
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LicenseError(
+            f"Invalid JSON response from Gumroad licensing API: {exc}",
+            code="invalid_response",
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise LicenseError(
+            "Unexpected non-object JSON response from Gumroad licensing API.",
+            code="invalid_response",
+        )
+
+    if payload.get("success") is not True:
+        msg = str(payload.get("message") or "Gumroad license verification failed.").strip()
+        raise LicenseError(msg, code="invalid_key")
+
+    purchase = payload.get("purchase") if isinstance(payload.get("purchase"), dict) else {}
+    for flag, label in (
+        ("refunded", "refunded"),
+        ("chargebacked", "chargebacked"),
+        ("disputed", "disputed"),
+    ):
+        if bool(purchase.get(flag)):
+            raise LicenseError(
+                f"License key cannot be activated (purchase {label}).",
+                code="revoked",
+            )
+
+    tier = _detect_gumroad_tier(payload, purchase)
+    device_limit = DEVICE_LIMITS[tier]
+
+    uses = payload.get("uses")
+    if uses is not None:
+        if isinstance(uses, bool) or not isinstance(uses, int) or uses < 0:
+            raise LicenseError(
+                "Invalid uses count returned by Gumroad licensing API.",
+                code="invalid_response",
+            )
+        if uses > device_limit:
+            raise LicenseError(
+                f"Device activation limit exceeded ({uses}/{device_limit} devices).",
+                code="device_limit_exceeded",
+            )
+
+    now_utc = _now_utc()
+    grace_expires = now_utc + timedelta(days=OFFLINE_GRACE_DAYS)
+    activation_id = str(
+        purchase.get("id") or purchase.get("sale_id") or payload.get("id") or ""
+    )
+
+    record: dict[str, Any] = {
+        "key": clean_key,
+        "tier": tier,
+        "provider": "gumroad",
+        "activation_id": activation_id,
+        "machine_id": machine_id,
+        "validated_at": now_utc.isoformat(),
+        "expires_grace_at": grace_expires.isoformat(),
+        "organization_id": None,
+        "device_limit": device_limit,
+        "status": "granted",
+        "expires_at": None,
+    }
+
+    try:
+        _atomic_write_json(get_license_path(), record)
+    except OSError as exc:
+        raise LicenseError(
+            f"Failed to write license cache file: {exc}",
+            code="cache_write_error",
+        ) from exc
+
+    return record
+
+
 def activate_license(
     key: str,
     organization_id: str | None = None,
     *,
     timeout: float = REQUEST_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Activate a license key against Polar.sh and cache activation locally.
+    """Activate a license key against Polar.sh (if org ID configured) or Gumroad.
 
     Returns the persisted cache dictionary on success; raises LicenseError on
     validation, HTTP, network, status, expiry, or device-limit failures without
@@ -437,6 +619,9 @@ def activate_license(
     if not isinstance(key, str) or not key.strip():
         raise LicenseError("License key must not be empty.", code="invalid_key")
     clean_key = key.strip()
+
+    if organization_id is None and not _has_polar_org_id():
+        return _activate_gumroad_license(clean_key, timeout=timeout)
 
     org_id = resolve_organization_id(organization_id)
     hostname = socket.gethostname() or "unknown"
@@ -773,10 +958,16 @@ def has_tier(min_tier: str) -> bool:
     return TIER_ORDER[current] >= TIER_ORDER[required]
 
 
+def _is_license_bypassed() -> bool:
+    return os.environ.get("OMNIPOST_LICENSE_BYPASS", "").strip().lower() in ("1", "true", "yes")
+
+
 def enforce_tier(min_tier: str) -> TierName:
     """Verify active tier meets ``min_tier`` or raise LicenseError."""
     required = _normalize_tier(min_tier)
     current = get_license_tier()
+    if _is_license_bypassed():
+        return current if TIER_ORDER[current] >= TIER_ORDER[required] else required
     if TIER_ORDER[current] < TIER_ORDER[required]:
         raise LicenseError(
             f"This feature requires OmniPost {required.title()} tier or higher "

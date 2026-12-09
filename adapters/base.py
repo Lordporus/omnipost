@@ -27,10 +27,36 @@ except ImportError:  # direct script execution from the scripts/ directory
         VerificationError,
     )
 
-ROOT = Path(__file__).resolve().parent.parent
-SHOTS_DIR = ROOT / "shots"
+_DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+ROOT = _DEFAULT_ROOT
+_DEFAULT_SHOTS_DIR = _DEFAULT_ROOT / "shots"
+SHOTS_DIR = _DEFAULT_SHOTS_DIR
 ARTIFACT_RETENTION = 20
 _LOG = logging.getLogger(__name__)
+
+
+def _resolve_shots_dir() -> Path:
+    """Resolve the failure-artifact directory.
+
+    Honors ``SHOTS_DIR`` and ``ROOT`` monkeypatches in tests, uses
+    ``ROOT/shots`` when running from a source checkout, and falls back to
+    ``settings.data_dir("shots")`` when installed in ``site-packages``.
+    """
+    if SHOTS_DIR != _DEFAULT_SHOTS_DIR:
+        return SHOTS_DIR
+    if ROOT != _DEFAULT_ROOT:
+        if "site-packages" not in ROOT.parts and "dist-packages" not in ROOT.parts:
+            return ROOT / "shots"
+    if "site-packages" in ROOT.parts or "dist-packages" in ROOT.parts:
+        try:
+            try:
+                from scripts import settings
+            except ImportError:
+                import settings  # type: ignore[no-redef]
+            return settings.data_dir("shots")
+        except Exception as exc:
+            _LOG.warning("settings_shots_dir_failed: %s", exc)
+    return SHOTS_DIR
 
 
 @dataclass(frozen=True)
@@ -148,11 +174,16 @@ def redact_html(html: str) -> str:
     return redact_text(out)
 
 
-def _enforce_retention(platform: str, keep: int = ARTIFACT_RETENTION) -> None:
+def _enforce_retention(
+    platform: str,
+    keep: int = ARTIFACT_RETENTION,
+    shots_dir: Path | None = None,
+) -> None:
     """Keep only the newest *keep* artifact files for *platform*."""
+    target_dir = shots_dir or _resolve_shots_dir()
     try:
         files = sorted(
-            (p for p in SHOTS_DIR.glob(f"{platform}_*") if p.is_file()),
+            (p for p in target_dir.glob(f"{platform}_*") if p.is_file()),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
@@ -167,26 +198,29 @@ def _enforce_retention(platform: str, keep: int = ARTIFACT_RETENTION) -> None:
 
 
 async def capture_failure_artifacts(page: Any, platform: str) -> dict[str, str]:
-    """Capture a redacted screenshot and DOM dump under ``ROOT/shots``.
+    """Capture a redacted screenshot and DOM dump under the shots directory.
 
-    Artifacts are never written to a CWD-relative path, known PII/secrets are
-    redacted before writing, and only the newest ``ARTIFACT_RETENTION`` files
-    per platform are kept. Capture failures are logged and never mask the
-    adapter error that triggered the capture.
+    Uses ``ROOT/shots`` in a source checkout (and honors ``SHOTS_DIR``/``ROOT``
+    monkeypatches), or ``settings.data_dir("shots")`` when installed in
+    ``site-packages``. Artifacts are never written to a CWD-relative path,
+    known PII/secrets are redacted before writing, and only the newest
+    ``ARTIFACT_RETENTION`` files per platform are kept. Capture failures are
+    logged and never mask the adapter error that triggered the capture.
 
     Returns a short summary plus any artifact paths; it never returns raw DOM.
     """
     artifacts: dict[str, str] = {"summary": f"{platform} publish failure"}
+    shots_dir = _resolve_shots_dir()
     try:
-        SHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        shots_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         _LOG.warning("artifact_dir_unavailable: %s", exc)
         return artifacts
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     base = f"{platform}_{stamp}"
-    shot_path = SHOTS_DIR / f"{base}.png"
-    html_path = SHOTS_DIR / f"{base}.html"
+    shot_path = shots_dir / f"{base}.png"
+    html_path = shots_dir / f"{base}.html"
 
     try:
         data = await page.send("Page.captureScreenshot", format="png")
@@ -204,7 +238,7 @@ async def capture_failure_artifacts(page: Any, platform: str) -> dict[str, str]:
     except Exception as exc:  # capture must not mask the original failure
         _LOG.warning("artifact_html_failed: %s", exc)
 
-    _enforce_retention(platform)
+    _enforce_retention(platform, shots_dir=shots_dir)
     return artifacts
 
 

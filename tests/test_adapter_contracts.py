@@ -63,6 +63,60 @@ class TestLinkedInComposerContracts(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(focus_calls), 2, "the dialog/editor should be polled")
 
+    @patch("adapters.linkedin.asyncio.sleep", new_callable=AsyncMock)
+    @patch.object(LinkedInAdapter, "_check_rate_limit", return_value=(True, None))
+    @patch.object(LinkedInAdapter, "_async_verify", return_value=True)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.linkedin.LinkedInAdapter._open_stealth")
+    @patch("scripts.browser.ensure_chrome")
+    def test_linkedin_brings_tab_to_front_before_trigger(
+        self, mock_ensure, mock_open, mock_settle, mock_verify, mock_rate, mock_sleep
+    ):
+        mock_page = AsyncMock()
+        mock_page.send.side_effect = [RuntimeError("bringToFront unsupported"), None]
+        mock_page.eval.side_effect = [
+            {"result": "clicked", "selector": 'button[id*="share-box"]', "candidates": 1},
+            "focused",
+            None,
+            json.dumps({"clicked": True}),
+            "success_toast_detected",
+        ]
+        mock_open.return_value = mock_page
+
+        result = self.adapter.publish(PublishPayload(text="Bring to front test"))
+
+        self.assertTrue(result.success)
+        self.assertEqual(mock_page.send.call_args_list[0].args, ("Page.bringToFront",))
+
+    @patch("adapters.linkedin.asyncio.sleep", new_callable=AsyncMock)
+    def test_linkedin_wait_for_editor_retries_when_share_compose_hydrating(self, mock_sleep):
+        import asyncio
+        from adapters.linkedin import FOCUS_EDITOR_JS, SHARE_COMPOSE_OPEN_JS
+
+        mock_page = AsyncMock()
+        mock_page.eval.side_effect = [
+            "no_editor",
+            "no_editor",
+            True,  # SHARE_COMPOSE_OPEN_JS
+            "no_editor",
+            "focused",
+        ]
+
+        status = asyncio.run(
+            self.adapter._wait_for_composer_editor(
+                mock_page,
+                attempts=2,
+                interval=0.01,
+                extra_settle=0.02,
+                extra_attempts=3,
+            )
+        )
+
+        self.assertEqual(status, "focused")
+        eval_exprs = [call.args[0] for call in mock_page.eval.call_args_list]
+        self.assertIn(SHARE_COMPOSE_OPEN_JS, eval_exprs)
+        self.assertEqual(eval_exprs.count(FOCUS_EDITOR_JS), 4)
+
 
 class TestLinkedInRateLimitContracts(unittest.TestCase):
     def setUp(self):
@@ -224,6 +278,27 @@ class TestTypedAdapterErrors(unittest.TestCase):
         self.assertEqual(error.context["candidates"], 2)
         self.assertEqual(error.context["extra"], True)
         self.assertEqual(error.selector, 'button[id*="share-box"]')
+
+    def test_capture_failure_artifacts_uses_data_dir_in_site_packages(self):
+        import asyncio
+        from adapters import base
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_shots = Path(tmp) / "data_shots"
+            fake_site_pkg = Path(tmp) / "venv" / "Lib" / "site-packages"
+            mock_page = AsyncMock()
+            mock_page.send.return_value = {"data": "aGVsbG8="}
+            mock_page.eval.return_value = "<html><body>err</body></html>"
+
+            with patch.object(base, "ROOT", fake_site_pkg), \
+                 patch("scripts.settings.data_dir", return_value=data_shots) as mock_data_dir:
+                artifacts = asyncio.run(base.capture_failure_artifacts(mock_page, "linkedin"))
+
+            mock_data_dir.assert_called_once_with("shots")
+            self.assertEqual(Path(artifacts["screenshot"]).parent, data_shots)
+            self.assertEqual(Path(artifacts["html"]).parent, data_shots)
+            self.assertTrue(Path(artifacts["screenshot"]).is_file())
+            self.assertTrue(Path(artifacts["html"]).is_file())
 
 
 class TestLinkedInFirstCommentContracts(unittest.TestCase):

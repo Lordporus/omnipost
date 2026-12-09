@@ -26,7 +26,7 @@
 * **Native MCP Server (`omnipost mcp`)**: Standard stdio JSON-RPC 2.0 server exposing `doctor`, `draft_post`, `capture_repo`, `publish_post` (safe `dry_run=True` default), and `get_analytics` for Claude Desktop, Cursor, and Windsurf.
 * **Isolated Multi-Client Profiles (`--profile <name>`)**: Strict per-profile isolation under `~/.omnipost/profiles/<name>/` (`config.json`, `.env`, `state.json`, `drafts/`, `shots/`, `browser-profile/`), while preserving full backward compatibility with root `~/.omnipost/` for default users.
 * **Dual Mode Delivery (Official REST + `$0` CDP Fallback)**: Automatically uses Official X API v2 (`OMNIPOST_X_ACCESS_TOKEN`) or Official LinkedIn REST (`OMNIPOST_LINKEDIN_ACCESS_TOKEN` + `OMNIPOST_LINKEDIN_PERSON_URN`) when configured, and seamlessly falls back to `$0` Chrome CDP without launching Chrome when official APIs cover all target platforms.
-* **Open-Core Licensing (`omnipost activate <KEY>`)**: Polar.sh license activation with deterministic machine fingerprinting, atomic `~/.omnipost/license.json` caching, and a 14-day offline grace window (Free MIT core, Pro 2-device, Agency 5-device).
+* **Open-Core Licensing (`omnipost activate <KEY>`)**: Gumroad (and Polar.sh) license activation with deterministic machine fingerprinting, atomic `~/.omnipost/license.json` caching, and a 14-day offline grace window (Free MIT core, Pro 2-device, Agency 5-device).
 
 ---
 
@@ -487,6 +487,25 @@ Contributions to adapters, rendering styles, or scheduling algorithms are welcom
 5. Open a Pull Request.
 
 New adapter checklist: implement the four methods in `adapters/base.py`, add a selector-contract suite, and add a row to the capabilities matrix above.
+
+---
+
+## Pro & Agency Licenses
+
+The core OmniPost CLI, scheduler, and single-profile publishing engine are open source under the MIT License. Commercial tiers unlock the native **MCP Server (`omnipost mcp`)** and **isolated multi-client workspaces (`--profile <name>`)**:
+
+| Tier | Price | Devices | Includes |
+| :--- | :--- | :--- | :--- |
+| **Free (MIT Core)** | $0 | Unlimited | `omnipost init`, `post`, `drop`, `schedule`, `doctor`, `browser`, `plan`, `daemon` |
+| **Pro** | **$29** | 2 devices | Everything in Free + `omnipost mcp` (stdio MCP server) + named `--profile` workspaces |
+| **Agency** | **$79** | 5 devices | Everything in Pro + 5-device team/agency activation limit |
+| **Done-For-You** | **$199** | 5 devices | Agency license + guided setup & custom deployment |
+
+Get your license key at **[buildporus.gumroad.com/l/omnipost-pro](https://buildporus.gumroad.com/l/omnipost-pro)** and activate it locally:
+
+```bash
+omnipost activate <YOUR-LICENSE-KEY>
+```
 
 ---
 
