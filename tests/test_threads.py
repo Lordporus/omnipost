@@ -315,6 +315,73 @@ class TestThreadsAdapter(unittest.TestCase):
         self.assertTrue(res.verified)
         self.assertEqual(res.post_id, "SLOW123")
 
+    def test_submit_confirmed_js_checks_toast_links_and_filters_loading_spinners(self):
+        js = threads_mod.SUBMIT_CONFIRMED_JS
+        self.assertIn('a[href*="/post/"]', js)
+        self.assertIn('data-visualcompletion="loading-state"', js)
+        self.assertIn('aria-placeholder', js)
+
+    def test_submit_post_js_prefers_dialog_composer(self):
+        js = threads_mod.SUBMIT_POST_JS
+        self.assertIn('div[role="dialog"] div[contenteditable="true"]', js)
+
+    def test_permalink_js_checks_status_toast_scope(self):
+        self.assertIn('[role="status"]', threads_mod.THREADS_PERMALINK_JS)
+
+    @patch.object(ThreadsAdapter, "_async_verify", return_value=True)
+    @patch("adapters.threads.asyncio.sleep", new_callable=AsyncMock)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.threads.ThreadsAdapter._open_stealth")
+    @patch("scripts.browser.ensure_chrome")
+    def test_posted_toast_confirms_even_while_dialog_closing(
+        self, mock_ensure, mock_open, mock_settle, mock_sleep, mock_verify
+    ):
+        mock_page = AsyncMock()
+        mock_page.eval.side_effect = [
+            json.dumps({"loading": False, "button": True}),
+            "clicked",
+            "focused",
+            json.dumps({"clicked": True}),
+            json.dumps({"editor_open": True, "posting": False, "posted": True}),
+            "https://www.threads.net/@lordporus_ai/post/TOAST99",
+        ]
+        mock_open.return_value = mock_page
+
+        res = self.adapter.publish(PublishPayload(text="Toast confirm test"))
+
+        self.assertTrue(res.success)
+        self.assertTrue(res.verified)
+        self.assertEqual(res.post_id, "TOAST99")
+
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.threads.ThreadsAdapter._open_stealth")
+    def test_verify_waits_for_hydration_before_reloading(self, mock_open, mock_settle, mock_sleep):
+        """Empty posts ([]) means React is still hydrating; do not reload immediately."""
+        mock_page = AsyncMock()
+        mock_page.eval.side_effect = [
+            json.dumps([]),
+            json.dumps(["Fresh post hydrated cleanly"]),
+        ]
+        mock_open.return_value = mock_page
+
+        verified = self.adapter.verify(None, "Fresh post hydrated cleanly")
+
+        self.assertTrue(verified)
+        mock_page.send.assert_not_awaited()
+
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.threads.ThreadsAdapter._open_stealth")
+    def test_verify_normalizes_smart_quotes(self, mock_open, mock_settle):
+        mock_page = AsyncMock()
+        mock_page.eval.return_value = json.dumps([
+            "Here\u2019s why \u201cThreads\u201d readback works now."
+        ])
+        mock_open.return_value = mock_page
+
+        verified = self.adapter.verify(None, 'Here\'s why "Threads" readback works now.')
+        self.assertTrue(verified)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -226,5 +226,140 @@ class TestTypedAdapterErrors(unittest.TestCase):
         self.assertEqual(error.selector, 'button[id*="share-box"]')
 
 
+class TestLinkedInFirstCommentContracts(unittest.TestCase):
+    def setUp(self):
+        self.adapter = LinkedInAdapter(port=9444)
+        self.adapter._profile_url = "https://www.linkedin.com/in/lordporus-ai/"
+
+    def test_toast_query_is_scoped_to_toast_containers(self):
+        from adapters.linkedin import TOAST_QUERY_JS
+
+        self.assertIn(".artdeco-toast-item", TOAST_QUERY_JS)
+        self.assertIn('div[role="alert"]', TOAST_QUERY_JS)
+        self.assertNotIn("document.querySelector('a[href*=", TOAST_QUERY_JS)
+        self.assertNotIn("document.querySelectorAll('span, div')", TOAST_QUERY_JS)
+
+    def test_permalink_validator_rejects_feed_and_profile_urls(self):
+        from adapters.linkedin import _is_valid_post_permalink
+
+        self.assertTrue(
+            _is_valid_post_permalink("https://www.linkedin.com/feed/update/urn:li:activity:777888999/")
+        )
+        self.assertFalse(_is_valid_post_permalink("https://www.linkedin.com/feed/"))
+        self.assertFalse(_is_valid_post_permalink("https://www.linkedin.com/in/lordporus-ai/recent-activity/all/"))
+        self.assertFalse(_is_valid_post_permalink(""))
+
+    @patch("adapters.linkedin.asyncio.sleep", new_callable=AsyncMock)
+    @patch.object(LinkedInAdapter, "_check_rate_limit", return_value=(True, None))
+    @patch.object(LinkedInAdapter, "_async_post_first_comment", new_callable=AsyncMock, return_value=True)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.linkedin.LinkedInAdapter._open_stealth")
+    @patch("scripts.browser.ensure_chrome")
+    def test_first_comment_targets_exact_toast_permalink_and_author(
+        self, mock_ensure, mock_open, mock_settle, mock_comment, mock_rate, mock_sleep
+    ):
+        post_url = "https://www.linkedin.com/feed/update/urn:li:activity:777888999/"
+        mock_page = AsyncMock()
+        mock_page.eval.side_effect = [
+            {"result": "clicked", "selector": 'button[id*="share-box"]', "candidates": 1},
+            "focused",
+            None,
+            json.dumps({"clicked": True}),
+            post_url,
+        ]
+        mock_open.return_value = mock_page
+
+        result = self.adapter.publish(
+            PublishPayload(
+                text="Shipping deterministic LinkedIn comments today.",
+                extra_metadata={"reply_text": "Source: https://example.com/post"},
+            )
+        )
+
+        self.assertTrue(result.success)
+        self.assertTrue(result.verified)
+        self.assertEqual(result.url, post_url)
+        self.assertEqual(result.post_id, "777888999")
+        self.assertTrue(result.raw_response.get("reply_posted"))
+        mock_comment.assert_awaited_once_with(
+            post_url,
+            "Source: https://example.com/post",
+            expected_text="Shipping deterministic LinkedIn comments today.",
+            expected_author_handle="lordporus-ai",
+        )
+
+    @patch("adapters.linkedin.asyncio.sleep", new_callable=AsyncMock)
+    @patch.object(LinkedInAdapter, "_check_rate_limit", return_value=(True, None))
+    @patch.object(LinkedInAdapter, "_async_verify", return_value=True)
+    @patch.object(LinkedInAdapter, "_async_post_first_comment", new_callable=AsyncMock)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.linkedin.LinkedInAdapter._open_stealth")
+    @patch("scripts.browser.ensure_chrome")
+    def test_skips_comment_when_toast_has_no_post_permalink(
+        self, mock_ensure, mock_open, mock_settle, mock_comment, mock_verify, mock_rate, mock_sleep
+    ):
+        mock_page = AsyncMock()
+        mock_page.eval.side_effect = [
+            {"result": "clicked", "selector": 'button[id*="share-box"]', "candidates": 1},
+            "focused",
+            None,
+            json.dumps({"clicked": True}),
+            "https://www.linkedin.com/feed/",
+            "https://www.linkedin.com/feed/",
+            "https://www.linkedin.com/feed/",
+            "https://www.linkedin.com/feed/",
+            "success_toast_detected",
+        ]
+        mock_open.return_value = mock_page
+
+        result = self.adapter.publish(
+            PublishPayload(
+                text="Post without toast permalink.",
+                extra_metadata={"reply_text": "Source: https://example.com/post"},
+            )
+        )
+
+        self.assertTrue(result.success)
+        self.assertIsNone(result.url)
+        self.assertFalse(result.raw_response.get("reply_posted"))
+        mock_comment.assert_not_called()
+
+    @patch("adapters.linkedin.asyncio.sleep", new_callable=AsyncMock)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.linkedin.LinkedInAdapter._open_stealth")
+    def test_first_comment_fails_closed_on_mismatched_or_feed_post(
+        self, mock_open, mock_settle, mock_sleep
+    ):
+        import asyncio
+
+        # 1. Non-permalink URL never even opens a page
+        ok_feed = asyncio.run(
+            self.adapter._async_post_first_comment(
+                "https://www.linkedin.com/feed/",
+                "Source: https://example.com",
+                expected_text="My post",
+                expected_author_handle="lordporus-ai",
+            )
+        )
+        self.assertFalse(ok_feed)
+        mock_open.assert_not_called()
+
+        # 2. Permalink page whose post content/author does not match refuses to type/submit
+        mock_page = AsyncMock()
+        mock_page.eval.return_value = "post_not_verified:text_mismatch"
+        mock_open.return_value = mock_page
+
+        ok_mismatch = asyncio.run(
+            self.adapter._async_post_first_comment(
+                "https://www.linkedin.com/feed/update/urn:li:activity:999000111/",
+                "Source: https://example.com",
+                expected_text="My actual post text",
+                expected_author_handle="lordporus-ai",
+            )
+        )
+        self.assertFalse(ok_mismatch)
+        mock_page.send.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

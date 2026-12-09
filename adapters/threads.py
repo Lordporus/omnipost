@@ -181,7 +181,11 @@ FOCUS_EDITOR_JS = r"""(() => {
 
 SUBMIT_POST_JS = r"""
 (() => {
-  const ed = document.querySelector('div[contenteditable="true"][role="textbox"]')
+  const ed = document.querySelector('div[role="dialog"] div[contenteditable="true"][role="textbox"]')
+    || document.querySelector('div[role="dialog"] div[data-lexical-editor="true"]')
+    || document.querySelector('div[role="dialog"] div[contenteditable="true"]')
+    || document.querySelector('div[role="menu"] div[contenteditable="true"]')
+    || document.querySelector('div[contenteditable="true"][role="textbox"]')
     || document.querySelector('div[data-lexical-editor="true"]')
     || document.querySelector('div[contenteditable="true"]');
   if (!ed) return JSON.stringify({error: 'no_editor'});
@@ -194,7 +198,12 @@ SUBMIT_POST_JS = r"""
   let n = ed;
   while (n && n !== document.body) {
     const postBtn = [...n.querySelectorAll('div[role="button"], button')]
-      .find(b => (b.innerText || '').trim().toLowerCase() === 'post');
+      .find(b => {
+        const label = (b.innerText || b.textContent || '').trim().toLowerCase();
+        if (label !== 'post') return false;
+        const br = b.getBoundingClientRect();
+        return br.width > 0 && br.height > 0;
+      });
     if (postBtn) {
       postBtn.click();
       return JSON.stringify({clicked: true});
@@ -207,19 +216,44 @@ SUBMIT_POST_JS = r"""
 
 SUBMIT_CONFIRMED_JS = r"""
 (() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    if (el.offsetParent !== null) return true;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
   const dialogEd = document.querySelector(
     'div[role="dialog"] div[contenteditable="true"], div[role="menu"] div[contenteditable="true"]'
   );
-  const anyEd = document.querySelector('div[contenteditable="true"][role="textbox"]')
-    || document.querySelector('div[contenteditable="true"]');
-  const hasDraftText = anyEd ? (anyEd.innerText || '').trim().length > 0 : false;
-  const editorOpen = !!(dialogEd && dialogEd.offsetParent !== null) || hasDraftText;
+  const dialogOpen = isVisible(dialogEd);
+  let editorOpen = dialogOpen;
+  if (!dialogEd) {
+    const anyEd = document.querySelector('div[contenteditable="true"][role="textbox"]')
+      || document.querySelector('div[contenteditable="true"]');
+    const placeholder = anyEd
+      ? (anyEd.getAttribute('aria-placeholder') || anyEd.getAttribute('data-placeholder') || '').trim()
+      : '';
+    const rawText = anyEd ? (anyEd.innerText || '').trim() : '';
+    const hasDraftText = isVisible(anyEd) && rawText.length > 0 && rawText !== placeholder;
+    editorOpen = hasDraftText;
+  }
 
-  const toasts = [...document.querySelectorAll('div[role="alert"], [data-testid*="toast"], [class*="toast"], [class*="Toast"], [role="status"]')];
-  const toastText = toasts.map(t => t.innerText || '').join(' ');
+  const toasts = [...document.querySelectorAll(
+    'div[role="alert"], [data-testid*="toast"], [class*="toast"], [class*="Toast"], [role="status"]'
+  )].filter(t => {
+    if (t.matches('[data-visualcompletion="loading-state"]')) return false;
+    const label = (t.getAttribute('aria-label') || '').trim();
+    const txt = (t.innerText || '').trim();
+    if (/^loading\.{0,3}$/i.test(label) && !txt) return false;
+    return true;
+  });
+  const toastText = toasts
+    .map(t => `${t.innerText || ''} ${t.getAttribute('aria-label') || ''}`)
+    .join(' ');
+  const hasPostLink = toasts.some(t => !!t.querySelector('a[href*="/post/"]'));
 
-  const isPosting = /posting/i.test(toastText);
-  const isPosted = /posted|sent|shared/i.test(toastText) || /\/post\//.test(toastText);
+  const isPosted = /posted|sent|shared|view post/i.test(toastText) || /\/post\//.test(toastText) || hasPostLink;
+  const isPosting = !isPosted && /posting/i.test(toastText);
 
   return JSON.stringify({
     editor_open: editorOpen,
@@ -246,7 +280,8 @@ THREADS_PERMALINK_JS = r"""
     'div[role="alert"]',
     '[data-testid*="toast"]',
     '[class*="toast"]',
-    '[class*="Toast"]'
+    '[class*="Toast"]',
+    '[role="status"]'
   ];
   for (const scopeSelector of toastScopes) {
     for (const scope of document.querySelectorAll(scopeSelector)) {
@@ -684,6 +719,10 @@ class ThreadsAdapter(PlatformAdapter):
                 except (CDPError, OSError, asyncio.TimeoutError, ValueError):
                     confirm_state = {}
 
+                if confirm_state.get("posted") is True:
+                    confirmed = True
+                    break
+
                 # If upload/publish is actively in-flight ("Posting..."), keep waiting
                 # (extend budget up to 90s on slow connections).
                 if confirm_state.get("posting") is True:
@@ -692,7 +731,7 @@ class ThreadsAdapter(PlatformAdapter):
                         max_checks = 90
                     continue
 
-                if confirm_state.get("posted") is True or confirm_state.get("editor_open") is False:
+                if confirm_state.get("editor_open") is False:
                     confirmed = True
                     break
 
@@ -700,6 +739,10 @@ class ThreadsAdapter(PlatformAdapter):
             # proceed to permalink/readback verification instead of falsely failing.
             if not confirmed and confirm_state.get("editor_open") is False:
                 confirmed = True
+            if not confirmed and saw_posting:
+                late_permalink = await self._poll_for_permalink(page, attempts=1, interval=0.0)
+                if late_permalink:
+                    confirmed = True
             if not confirmed:
                 arts = await capture_failure_artifacts(page, "threads")
                 raise SelectorError(
@@ -818,6 +861,17 @@ class ThreadsAdapter(PlatformAdapter):
                 error=f"{type(exc).__name__}: {exc}",
             )
 
+    @staticmethod
+    def _normalize_verify_text(text: str) -> str:
+        """Normalize whitespace and smart quotes for resilient readback matching."""
+        cleaned = (
+            text.replace("\u2018", "'")
+            .replace("\u2019", "'")
+            .replace("\u201c", '"')
+            .replace("\u201d", '"')
+        )
+        return re.sub(r"\s+", " ", cleaned).strip().lower()
+
     async def _async_verify(self, post_id: str | None, text_snippet: str) -> bool:
         """Read-back verification on the user's profile timeline."""
         target_url = self._profile_url()
@@ -825,13 +879,18 @@ class ThreadsAdapter(PlatformAdapter):
             page = await self._open_stealth(target_url)
             try:
                 deadline = time.time() + 30.0
-                norm_snippet = re.sub(r"\s+", " ", text_snippet[:35]).strip().lower()
+                norm_snippet = self._normalize_verify_text(text_snippet[:35])
+                if not norm_snippet:
+                    return False
 
                 check_js = THREADS_VERIFY_JS
                 attempt = 0
+                saw_posts = False
 
                 while time.time() < deadline:
-                    if attempt > 0:
+                    # Only reload once posts have rendered (stale DOM) or after
+                    # giving initial React hydration several polls to finish.
+                    if attempt > 0 and (saw_posts or attempt % 4 == 0):
                         try:
                             await page.send("Page.reload", ignoreCache=True)
                         except (CDPError, OSError, asyncio.TimeoutError):
@@ -845,9 +904,11 @@ class ThreadsAdapter(PlatformAdapter):
                         posts = []
                     if not isinstance(posts, list):
                         posts = []
+                    if posts:
+                        saw_posts = True
 
                     for p_text in posts:
-                        if norm_snippet in re.sub(r"\s+", " ", str(p_text)).lower():
+                        if norm_snippet in self._normalize_verify_text(str(p_text)):
                             return True
                     await asyncio.sleep(1.5)
                 return False

@@ -122,6 +122,31 @@ def _trigger_diagnostics(value: Any) -> dict[str, Any]:
     return {"result": "not_found", "selector": None, "candidates": 0}
 
 
+def _is_valid_post_permalink(url: str) -> bool:
+    """Return True only when *url* points to a specific LinkedIn post permalink."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    lower = raw.lower()
+    if not lower.startswith(("http://", "https://")) or "linkedin.com" not in lower:
+        return False
+    return bool(re.search(r"urn:li:activity:\d+", raw) or "/posts/" in lower)
+
+
+def _normalize_post_url(raw_url: str) -> str:
+    """Normalize relative LinkedIn permalinks to absolute https URLs."""
+    cleaned = (raw_url or "").strip()
+    if cleaned.startswith("/"):
+        return f"https://www.linkedin.com{cleaned}"
+    return cleaned
+
+
+def _extract_activity_id(url: str) -> str | None:
+    """Extract numeric LinkedIn activity ID from a post URL/URN if present."""
+    match = re.search(r"urn:li:activity:(\d+)", url or "")
+    return match.group(1) if match else None
+
+
 def _focus_status(value: Any) -> str:
     """Normalize the editor-focus result from mocked or real CDP eval."""
     if isinstance(value, dict):
@@ -372,16 +397,21 @@ SUBMIT_POST_JS = r"""
 
 TOAST_QUERY_JS = r"""
 (() => {
-  const toastLink = document.querySelector('a[href*="/feed/update/urn:li:activity:"]')
-    || document.querySelector('a[href*="urn:li:activity:"]')
-    || document.querySelector('div[role="alert"] a')
-    || document.querySelector('.artdeco-toast-item a');
-  if (toastLink && toastLink.href) return toastLink.href;
-  const toastSpan = [...document.querySelectorAll('span, div')].find(s => {
-    const t = (s.innerText || '').toLowerCase();
-    return t.includes('post successful') || t.includes('your post was shared') || t.includes('view post');
-  });
-  if (toastSpan) return 'success_toast_detected';
+  const toastRoots = [
+    ...document.querySelectorAll('.artdeco-toast-item, div[role="alert"]')
+  ];
+  for (const root of toastRoots) {
+    const toastLink = root.querySelector('a[href*="/feed/update/urn:li:activity:"]')
+      || root.querySelector('a[href*="urn:li:activity:"]')
+      || root.querySelector('a[href*="/posts/"]');
+    if (toastLink && toastLink.href) return toastLink.href;
+  }
+  for (const root of toastRoots) {
+    const t = (root.innerText || '').toLowerCase();
+    if (t.includes('post successful') || t.includes('your post was shared') || t.includes('view post')) {
+      return 'success_toast_detected';
+    }
+  }
   return null;
 })()
 """
@@ -489,6 +519,11 @@ class LinkedInAdapter(PlatformAdapter):
             supports_pdf_carousel=True,
             requires_public_image_url=False,
         )
+
+    def _extract_profile_handle(self) -> str:
+        """Extract the LinkedIn /in/<handle> slug from configured profile_url."""
+        match = re.search(r"/in/([^/?#]+)", self._profile_url or "")
+        return match.group(1).strip() if match else ""
 
     @staticmethod
     def _last_linkedin_post_at(state: dict[str, Any]) -> datetime | None:
@@ -955,15 +990,14 @@ class LinkedInAdapter(PlatformAdapter):
                 try:
                     toast_res = await page.eval(TOAST_QUERY_JS)
                     if toast_res and toast_res != "null":
-                        if "http" in toast_res or "urn:li:activity" in toast_res:
-                            toast_url = toast_res
+                        if toast_res == "success_toast_detected":
                             verified = True
-                            m = re.search(r"urn:li:activity:(\d+)", toast_url)
-                            if m:
-                                post_id = m.group(1)
                             break
-                        elif toast_res == "success_toast_detected":
+                        candidate_url = _normalize_post_url(str(toast_res))
+                        if _is_valid_post_permalink(candidate_url):
+                            toast_url = candidate_url
                             verified = True
+                            post_id = _extract_activity_id(candidate_url)
                             break
                 except (CDPError, OSError, asyncio.TimeoutError):
                     pass
@@ -976,13 +1010,21 @@ class LinkedInAdapter(PlatformAdapter):
             reply_text = str((payload.extra_metadata or {}).get("reply_text") or "").strip()
             if verified and toast_url and reply_text:
                 try:
-                    comment_ok = await self._async_post_first_comment(str(toast_url), reply_text)
+                    comment_ok = await self._async_post_first_comment(
+                        str(toast_url),
+                        reply_text,
+                        expected_text=payload.text,
+                        expected_author_handle=self._extract_profile_handle(),
+                    )
                     raw_response["reply_posted"] = bool(comment_ok)
                     if not comment_ok:
                         _LOG.warning("linkedin_first_comment_failed: did not confirm for %s", toast_url)
                 except Exception as exc:
                     raw_response["reply_posted"] = False
                     _LOG.warning("linkedin_first_comment_failed: %s", exc)
+            elif reply_text and not toast_url:
+                raw_response["reply_posted"] = False
+                _LOG.info("linkedin_first_comment_skipped: no verified post permalink for reply_text")
 
             return PublishResult(
                 platform="linkedin",
@@ -995,42 +1037,105 @@ class LinkedInAdapter(PlatformAdapter):
         finally:
             await page.__aexit__(None, None, None)
 
-    async def _async_post_first_comment(self, activity_url: str, comment_text: str) -> bool:
-        """Best-effort First Comment on LinkedIn after the main post is verified."""
-        page = await self._open_stealth(activity_url)
+    async def _async_post_first_comment(
+        self,
+        activity_url: str,
+        comment_text: str,
+        *,
+        expected_text: str = "",
+        expected_author_handle: str = "",
+    ) -> bool:
+        """Post First Comment on LinkedIn only after positively verifying the target post."""
+        clean_url = _normalize_post_url(activity_url)
+        if not _is_valid_post_permalink(clean_url):
+            _LOG.warning("linkedin_first_comment_skipped: invalid post permalink %r", activity_url)
+            return False
+
+        activity_id = _extract_activity_id(clean_url) or ""
+        norm_snippet = re.sub(r"\s+", " ", (expected_text or "")[:60]).strip().lower()
+        author_handle = (expected_author_handle or "").strip().lower()
+
+        page = await self._open_stealth(clean_url)
         try:
             await browser.settle_page(page, 4.0)
-            focused = await page.eval(
-                """(() => {
-                    const commentBtn = [...document.querySelectorAll('button')]
-                        .find(b => /comment/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')));
-                    if (commentBtn) commentBtn.click();
-                    const ed = document.querySelector('.comments-comment-box__form div[contenteditable="true"]')
-                        || document.querySelector('div[role="textbox"][aria-label*="comment" i]')
-                        || document.querySelector('div.ql-editor[contenteditable="true"]');
-                    if (ed) { ed.focus(); ed.click(); return 'focused'; }
-                    return commentBtn ? 'clicked_comment' : 'none';
-                })()"""
-            )
+            verify_and_focus_js = f"""(() => {{
+                const activityId = {json.dumps(activity_id)};
+                const snippet = {json.dumps(norm_snippet)};
+                const authorHandle = {json.dumps(author_handle)};
+                const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+
+                window.__omniTargetPost = null;
+                const href = (window.location && window.location.href) ? window.location.href : '';
+                if (activityId && href && !href.includes('urn:li:activity:' + activityId) && !href.includes('/posts/')) {{
+                    return 'post_not_verified:url_mismatch';
+                }}
+
+                let container = null;
+                if (activityId) {{
+                    const urn = 'urn:li:activity:' + activityId;
+                    container = document.querySelector('[data-urn*="' + urn + '"]')
+                        || document.querySelector('[data-id*="' + urn + '"]');
+                    if (!container) {{
+                        const candidates = [...document.querySelectorAll('div.feed-shared-update-v2, article, div.occludable-update')];
+                        container = candidates.find(el => el.querySelector('a[href*="' + urn + '"]')) || null;
+                    }}
+                }}
+                if (!container) {{
+                    const onPermalink = !activityId || !href || href.includes('urn:li:activity:' + activityId) || href.includes('/posts/');
+                    if (onPermalink) {{
+                        container = document.querySelector('div[role="main"], main');
+                    }}
+                }}
+                if (!container) return 'post_not_verified:container_not_found';
+
+                if (snippet && !norm(container.innerText).includes(snippet)) {{
+                    return 'post_not_verified:text_mismatch';
+                }}
+                if (authorHandle) {{
+                    const authorLinks = [...container.querySelectorAll('a[href*="/in/"]')];
+                    if (authorLinks.length > 0) {{
+                        const matchesAuthor = authorLinks.some(a =>
+                            (a.getAttribute('href') || '').toLowerCase().includes('/in/' + authorHandle)
+                        );
+                        if (!matchesAuthor) return 'post_not_verified:author_mismatch';
+                    }}
+                }}
+
+                window.__omniTargetPost = container;
+                const commentBtn = [...container.querySelectorAll('button')]
+                    .find(b => /comment/i.test((b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '')));
+                if (commentBtn) commentBtn.click();
+                const ed = container.querySelector('.comments-comment-box__form div[contenteditable="true"]')
+                    || container.querySelector('div[role="textbox"][aria-label*="comment" i]')
+                    || container.querySelector('div.ql-editor[contenteditable="true"]');
+                if (ed) {{ ed.focus(); ed.click(); return 'focused'; }}
+                return commentBtn ? 'clicked_comment' : 'none';
+            }})()"""
+            focused = await page.eval(verify_and_focus_js)
             if focused == "clicked_comment":
                 await asyncio.sleep(1.5)
                 focused = await page.eval(
                     """(() => {
-                        const ed = document.querySelector('.comments-comment-box__form div[contenteditable="true"]')
-                            || document.querySelector('div[role="textbox"][aria-label*="comment" i]')
-                            || document.querySelector('div.ql-editor[contenteditable="true"]');
+                        const container = window.__omniTargetPost;
+                        if (!container) return 'post_not_verified:lost_container';
+                        const ed = container.querySelector('.comments-comment-box__form div[contenteditable="true"]')
+                            || container.querySelector('div[role="textbox"][aria-label*="comment" i]')
+                            || container.querySelector('div.ql-editor[contenteditable="true"]');
                         if (ed) { ed.focus(); ed.click(); return 'focused'; }
                         return 'none';
                     })()"""
                 )
             if focused != "focused":
+                _LOG.warning("linkedin_first_comment_aborted: focus_status=%r for %s", focused, clean_url)
                 return False
             await page.send("Input.insertText", text=comment_text)
             await asyncio.sleep(1.0)
             submitted = await page.eval(
                 """(() => {
-                    const btn = document.querySelector('button.comments-comment-box__submit-button')
-                        || [...document.querySelectorAll('.comments-comment-box__form button, button')]
+                    const container = window.__omniTargetPost;
+                    if (!container) return false;
+                    const btn = container.querySelector('button.comments-comment-box__submit-button')
+                        || [...container.querySelectorAll('.comments-comment-box__form button, button')]
                             .find(b => /^(comment|post)$/i.test((b.innerText || '').trim()));
                     if (!btn || btn.disabled) return false;
                     btn.click();
