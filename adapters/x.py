@@ -223,7 +223,9 @@ class XAdapter(PlatformAdapter):
             await browser.settle_page(page, 4.0)
             focused = await page.eval(
                 """(() => {
-                    const box = document.querySelector('[data-testid="tweetTextarea_0"]');
+                    const box = document.querySelector('[data-testid="tweetTextarea_0"]')
+                        || document.querySelector('[role="textbox"][contenteditable="true"]')
+                        || document.querySelector('textarea');
                     if (box) { box.click(); box.focus(); return 'box'; }
                     const replyBtn = document.querySelector('[data-testid="reply"]');
                     if (replyBtn) { replyBtn.click(); return 'clicked_reply'; }
@@ -234,19 +236,39 @@ class XAdapter(PlatformAdapter):
                 await asyncio.sleep(1.5)
                 focused = await page.eval(
                     """(() => {
-                        const box = document.querySelector('[data-testid="tweetTextarea_0"]');
+                        const box = document.querySelector('[data-testid="tweetTextarea_0"]')
+                            || document.querySelector('[role="textbox"][contenteditable="true"]')
+                            || document.querySelector('textarea');
                         if (box) { box.click(); box.focus(); return 'box'; }
                         return 'none';
                     })()"""
                 )
             if focused != "box":
                 return False
+            pos = await page.eval(
+                """(() => {
+                    const box = document.querySelector('[data-testid="tweetTextarea_0"]')
+                        || document.querySelector('[role="textbox"][contenteditable="true"]')
+                        || document.querySelector('textarea');
+                    if (!box || box.tagName !== 'TEXTAREA') return null;
+                    const r = box.getBoundingClientRect();
+                    if (!r || (!r.width && !r.height)) return null;
+                    return {x: Math.round(r.left + Math.min(20, r.width / 2)), y: Math.round(r.top + Math.min(15, r.height / 2))};
+                })()"""
+            )
+            if pos and isinstance(pos, dict) and "x" in pos and "y" in pos:
+                await page.send("Input.dispatchMouseEvent", type="mousePressed", x=pos["x"], y=pos["y"], button="left", clickCount=1)
+                await page.send("Input.dispatchMouseEvent", type="mouseReleased", x=pos["x"], y=pos["y"], button="left", clickCount=1)
+                await asyncio.sleep(0.2)
             await page.send("Input.insertText", text=reply_text)
             await asyncio.sleep(1.0)
             clicked = await page.eval(
                 """(() => {
                     const btn = document.querySelector('[data-testid="tweetButtonInline"]')
-                        || document.querySelector('[data-testid="tweetButton"]');
+                        || document.querySelector('[data-testid="tweetButton"]')
+                        || [...document.querySelectorAll('button, div[role="button"]')].find(
+                            b => ['Reply', 'Post'].includes((b.innerText || b.textContent || '').trim())
+                        );
                     if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
                     btn.click();
                     return true;

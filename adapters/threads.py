@@ -231,10 +231,14 @@ SUBMIT_CONFIRMED_JS = r"""
     const anyEd = document.querySelector('div[contenteditable="true"][role="textbox"]')
       || document.querySelector('div[contenteditable="true"]');
     const placeholder = anyEd
-      ? (anyEd.getAttribute('aria-placeholder') || anyEd.getAttribute('data-placeholder') || '').trim()
+      ? (anyEd.getAttribute('aria-placeholder')
+         || anyEd.getAttribute('data-placeholder')
+         || anyEd.querySelector('[data-placeholder]')?.getAttribute('data-placeholder')
+         || '').trim()
       : '';
     const rawText = anyEd ? (anyEd.innerText || '').trim() : '';
-    const hasDraftText = isVisible(anyEd) && rawText.length > 0 && rawText !== placeholder;
+    const isFeedPlaceholder = /^(what's new\??|start a thread\.{0,3}|say more\.{0,3})$/i.test(rawText);
+    const hasDraftText = isVisible(anyEd) && rawText.length > 0 && rawText !== placeholder && !isFeedPlaceholder;
     editorOpen = hasDraftText;
   }
 

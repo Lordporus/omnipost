@@ -421,6 +421,11 @@ class TestThreadsAdapter(unittest.TestCase):
                 ],
             )
 
+    def test_submit_confirmed_js_ignores_inline_feed_placeholder(self):
+        self.assertIn("what's new", threads_mod.SUBMIT_CONFIRMED_JS.lower())
+        self.assertIn("isFeedPlaceholder", threads_mod.SUBMIT_CONFIRMED_JS)
+        self.assertIn("!isFeedPlaceholder", threads_mod.SUBMIT_CONFIRMED_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

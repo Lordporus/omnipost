@@ -478,12 +478,16 @@ async def _click_post(page: Session) -> str:
 
 PROFILE_JS = r"""
 (() => {
-  const out = [...document.querySelectorAll('article[data-testid="tweet"]')]
-    .slice(0, %d).map(a => {
-      const t = a.querySelector('[data-testid="tweetText"]');
-      const link = a.querySelector('a[href*="/status/"]');
+  const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
+  const nodes = articles.length ? articles : [...document.querySelectorAll('article')];
+  const out = nodes.slice(0, %d).map(a => {
+      const t = a.querySelector('[data-testid="tweetText"]')
+        || a.querySelector('div[class*="whitespace-pre-wrap"]')
+        || a.querySelector('[lang]');
+      const link = a.querySelector('a[href*="/status/"]:not([href*="/analytics"]):not([href*="/photo/"])')
+        || a.querySelector('a[href*="/status/"]');
       const time = a.querySelector('time');
-      return {text: t ? t.innerText : '',
+      return {text: t ? t.innerText : (a.innerText || ''),
               url: link ? 'https://x.com' + link.getAttribute('href') : '',
               at: time ? time.getAttribute('datetime') : ''};
     });
@@ -531,13 +535,16 @@ def _norm(s: str) -> str:
 
 SCROLL_TO_ARTICLE_JS = r"""
 (() => {
-  const el = document.querySelector('article[data-testid="tweet"]');
+  const el = document.querySelector('article[data-testid="tweet"]') || document.querySelector('article');
   if (!el) return 'no-article';
   el.scrollIntoView({block: 'start'});
   // scrollIntoView aligns the post with the viewport top, which hides its FIRST
   // LINE - the hook, the line most worth verifying - under the sticky header.
   window.scrollBy(0, -110);
-  return 'scrolled:' + (el.querySelector('[data-testid="tweetText"]') ? 'with-text' : 'no-text');
+  const hasText = el.querySelector('[data-testid="tweetText"]')
+    || el.querySelector('div[class*="whitespace-pre-wrap"]')
+    || el.querySelector('[lang]');
+  return 'scrolled:' + (hasText ? 'with-text' : 'no-text');
 })()
 """
 

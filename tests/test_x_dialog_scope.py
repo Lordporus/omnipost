@@ -279,6 +279,13 @@ class TestPostPathsAndCDPFallback(unittest.TestCase):
         )
         self.assertEqual(page.set_files[0]["nodeId"], 77)
 
+    def test_profile_and_scroll_js_support_xds_articles(self):
+        self.assertIn("document.querySelectorAll('article')", post.PROFILE_JS)
+        self.assertIn("whitespace-pre-wrap", post.PROFILE_JS)
+        self.assertIn(':not([href*="/analytics"]):not([href*="/photo/"])', post.PROFILE_JS)
+        self.assertIn("document.querySelector('article')", post.SCROLL_TO_ARTICLE_JS)
+        self.assertIn("whitespace-pre-wrap", post.SCROLL_TO_ARTICLE_JS)
+
 
 if __name__ == "__main__":
     unittest.main()
