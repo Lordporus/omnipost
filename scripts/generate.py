@@ -288,6 +288,52 @@ def _validate_summary(item: dict[str, Any], title: str, summary: str) -> str:
     return clean
 
 
+def _synthesize_github_repo_points(
+    top_item: dict[str, Any],
+    title: str,
+    summary: str,
+    repo_url: str,
+    existing: list[str],
+) -> list[str]:
+    """Synthesize up to 3 grounded points from a short GitHub repo item."""
+    points = list(existing)
+    seen = {_normalise_point(p) for p in points if _normalise_point(p)}
+
+    def _add(candidate: str) -> None:
+        clean = _clean_point(strip_external_urls(candidate))
+        norm = _normalise_point(clean)
+        if not norm or norm in seen or len(clean) <= 15:
+            return
+        seen.add(norm)
+        points.append(clean)
+
+    _add(summary)
+
+    owner = ""
+    repo_name = ""
+    m = re.search(r"github\.com/([^/\s]+)/([^/\s?#]+)", repo_url, re.IGNORECASE)
+    if m:
+        owner = m.group(1)
+        repo_name = m.group(2).removesuffix(".git")
+
+    language = str(top_item.get("language") or "").strip()
+    slug = f"{owner}/{repo_name}" if owner and repo_name else title
+
+    if owner and repo_name:
+        if language:
+            _add(f"Open-source {language} repository {slug} maintained by {owner} on GitHub")
+        else:
+            _add(f"Open-source repository {slug} maintained by {owner} on GitHub")
+        _add(f"Inspect {slug} source code and tradeoffs directly in the {owner} repository")
+    else:
+        _add(f"Open-source repository {title} with implementation details in the linked repo")
+
+    if len(points) < 3 and title:
+        _add(f"{title}: evaluate architecture fit and production constraints before adopting")
+
+    return points[:3]
+
+
 def generate_heuristic_topic(
     kind: str,
     items: list[dict[str, Any]],
@@ -303,10 +349,20 @@ def generate_heuristic_topic(
     top_item = sorted_items[0]
     title = strip_external_urls(str(top_item.get("title") or "Engineering Update").strip())
     summary = _validate_summary(top_item, title, _summary_for_item(top_item))
-    points = extract_key_takeaways(summary, exclude_title=title, item=top_item)
-
     pillar = str(top_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
-    repo_url = str(top_item.get("repo_url") or top_item.get("url") or "").strip()
+    explicit_repo_url = str(top_item.get("repo_url") or "").strip()
+    repo_url = str(explicit_repo_url or top_item.get("url") or "").strip()
+    is_github_repo = pillar == "github_repo" or bool(explicit_repo_url)
+
+    points = extract_key_takeaways(
+        summary,
+        exclude_title=title,
+        item=top_item,
+        require_three=not is_github_repo,
+    )
+    if is_github_repo and len(points) < 3:
+        points = _synthesize_github_repo_points(top_item, title, summary, repo_url, points)
+
     reply_text = extract_reply_text({"repo_url": repo_url, "url": top_item.get("url")})
 
     category = "AI UPDATE" if kind == "ai_update" else "TECH INSIGHT"

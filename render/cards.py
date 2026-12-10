@@ -416,20 +416,21 @@ async def _capture_card_png(
 
 def generate_topic_cards(
     topic_data: dict[str, Any],
-    base_name: str,
+    base_name: str = "topic",
     output_dir: Path | None = None,
     author: str = "@Lordporus • OmniPost",
     explicit_count: int | None = None,
     scale: float = DEFAULT_SCALE,
     date_str: str | None = None,
+    out_dir: Path | None = None,
 ) -> list[Path]:
     """Generates 1, 2, or 3 standalone 9:16 PNG cards for a topic.
 
     Raises ``RenderError`` when slide content is insufficient or capture fails;
     callers must not substitute a text-only fallback.
     """
-    out_dir = output_dir or (ROOT / "scratch" / "cards")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_out_dir = Path(out_dir or output_dir or (ROOT / "scratch" / "cards"))
+    resolved_out_dir.mkdir(parents=True, exist_ok=True)
 
     from scripts import generate
 
@@ -450,17 +451,18 @@ def generate_topic_cards(
             author=author,
             font_css=font_css,
         )
-        preview_html = out_dir / f"{base_name}_card_{idx + 1}.html"
+        preview_html = resolved_out_dir / f"{base_name}_card_{idx + 1}.html"
         preview_html.write_text(card_html, encoding="utf-8")
 
-        target_png = out_dir / f"{base_name}_card_{idx + 1}.png"
+        target_png = resolved_out_dir / f"{base_name}_card_{idx + 1}.png"
         print(f"[CARDS] Rendering 9:16 card {idx + 1}/{len(slides)} -> {target_png.name}...")
         asyncio.run(_capture_card_png(card_html, target_png, port=cdp_port, scale=scale))
-        created_paths.append(target_png)
+        if target_png.is_file() and target_png.stat().st_size > 0:
+            created_paths.append(target_png)
 
     if not created_paths:
         raise RenderError("capture_failed: no cards were produced")
-    return created_paths
+    return created_paths[:4]
 
 
 def main() -> None:

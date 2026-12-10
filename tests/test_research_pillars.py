@@ -280,3 +280,37 @@ def test_capture_repo_screenshot_rejects_blank_and_falls_back_to_opengraph(tmp_p
     mock_og.assert_called_once_with("https://github.com/acme/fast-agent")
     assert result == out_file
     assert out_file.read_bytes() == og_png
+
+
+def test_github_repo_one_sentence_heuristic_fallback():
+    from scripts import generate
+
+    # 1-sentence description (>= 40 chars, 4 words) that yields only 1 raw sentence
+    # and previously raised TopicRejected("insufficient_takeaways").
+    item = {
+        "source": "github_trending",
+        "pillar": "github_repo",
+        "title": "acme/fast-agent",
+        "summary": "Distributed configuration synchronization framework.",
+        "repo_url": "https://github.com/acme/fast-agent",
+        "url": "https://github.com/acme/fast-agent",
+        "language": "Python",
+        "score": 456,
+    }
+    topic = generate.generate_heuristic_topic("tech_insight", [item])
+    assert len(topic["points"]) == 3
+    assert any("acme/fast-agent" in p for p in topic["points"])
+    assert len(topic["carousel"]["slides"]) == 4
+    assert topic["x"]
+
+    # Also works when repo_url is present without explicit pillar="github_repo"
+    item_no_pillar = {
+        "source": "hn",
+        "title": "beta/rust-kv",
+        "summary": "Distributed configuration synchronization framework.",
+        "repo_url": "https://github.com/beta/rust-kv",
+        "score": 120,
+    }
+    topic2 = generate.generate_heuristic_topic("tech_insight", [item_no_pillar])
+    assert len(topic2["points"]) == 3
+    assert any("beta/rust-kv" in p for p in topic2["points"])

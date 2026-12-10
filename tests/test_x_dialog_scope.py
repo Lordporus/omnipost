@@ -154,5 +154,103 @@ class TestXTextGuard(unittest.TestCase):
         self.assertIn("text did not land", str(raised.exception))
 
 
+class TestPostPathsAndCDPFallback(unittest.TestCase):
+    def test_paths_route_through_settings_unless_root_monkeypatched(self):
+        with TemporaryDirectory() as tmp:
+            fake_base = Path(tmp) / "custom_home"
+            fake_paths = {
+                "state": fake_base / "state.json",
+                "shots": fake_base / "shots",
+                "swipe": fake_base / "swipe",
+            }
+            with patch.object(post.settings, "resolve_paths", return_value=fake_paths), \
+                 patch.object(post.ledger, "load_state", return_value={"posts": []}) as mock_load:
+                self.assertEqual(post._state_path(), fake_paths["state"])
+                self.assertEqual(post._shots_dir(), fake_paths["shots"])
+                self.assertEqual(post._swipe_dir(), fake_paths["swipe"])
+                post.load_state()
+                mock_load.assert_called_once_with(fake_paths["state"])
+
+            monkey_root = Path(tmp) / "monkey_root"
+            with patch.object(post, "ROOT", monkey_root), \
+                 patch.object(post.ledger, "load_state", return_value={"posts": []}) as mock_load:
+                self.assertEqual(post._state_path(), monkey_root / "state.json")
+                self.assertEqual(post._shots_dir(), monkey_root / "shots")
+                self.assertEqual(post._swipe_dir(), monkey_root / "swipe")
+                post.load_state()
+                mock_load.assert_called_once_with(monkey_root / "state.json")
+
+    def test_do_post_brings_to_front_before_navigate_and_falls_back_to_cdp_click(self):
+        class _FallbackPage:
+            def __init__(self):
+                self.calls = []
+                self.mouse = []
+                self.cdp_clicked = False
+
+            async def send(self, method, **kwargs):
+                self.calls.append((method, kwargs))
+                if method == "Input.dispatchMouseEvent":
+                    self.mouse.append(kwargs)
+                    if kwargs.get("type") == "mouseReleased":
+                        self.cdp_clicked = True
+                if method == "Page.captureScreenshot":
+                    return {"data": "iVBORw0KGgo="}
+                return {}
+
+            async def eval(self, js):
+                if js == post.COMPOSE_READY_JS:
+                    return "ready" if self.cdp_clicked else "no-dialog"
+                if "SideNav_NewTweet_Button" in js and "getBoundingClientRect" in js:
+                    return {"x": 120, "y": 340}
+                if "SideNav_NewTweet_Button" in js:
+                    return True
+                if js == "location.href":
+                    return "https://x.com/home"
+                return ""
+
+            async def __aexit__(self, *_exc):
+                return None
+
+        page = _FallbackPage()
+
+        async def _open(_url):
+            return page
+
+        async def _login(_page):
+            return {"logged_in": True, "handle": ""}
+
+        async def _insert(_page, text):
+            return text
+
+        async def _settle(*_args, **_kwargs):
+            return None
+
+        with TemporaryDirectory() as tmp:
+            with patch.multiple(
+                post,
+                ROOT=Path(tmp),
+                cfg=lambda: {},
+                load_state=lambda: {},
+                handle=lambda: "",
+                validate_draft_guardrails=lambda **_kw: None,
+                _open=_open,
+                wait_login=_login,
+                _insert_text=_insert,
+            ), patch("scripts.browser.ensure_chrome"), \
+               patch("scripts.browser.settle_page", new=_settle), \
+               patch("asyncio.sleep", new=_no_sleep):
+                result = asyncio.run(post.do_post("hello world from builder", dry_run=True))
+
+        self.assertEqual(result.get("dry_run"), True)
+        methods = [(m, kw.get("url")) for m, kw in page.calls]
+        bring_idx = methods.index(("Page.bringToFront", None))
+        nav_compose_idx = methods.index(("Page.navigate", "https://x.com/compose/post"))
+        self.assertLess(bring_idx, nav_compose_idx)
+        mouse_types = [m["type"] for m in page.mouse]
+        self.assertIn("mousePressed", mouse_types)
+        self.assertIn("mouseReleased", mouse_types)
+        self.assertTrue(all(m["x"] == 120 and m["y"] == 340 for m in page.mouse))
+
+
 if __name__ == "__main__":
     unittest.main()

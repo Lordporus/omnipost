@@ -306,27 +306,45 @@ def _cmd_post(args: argparse.Namespace) -> int:
         for plat in shot_targets:
             draft_payload["platforms"][plat]["media"] = [str(shot_path)]
     else:
+        scratch_base = (
+            ROOT / "scratch"
+            if ROOT != Path(__file__).resolve().parent.parent
+            else settings.data_dir("scratch")
+        )
+        media_paths: list[str] = []
         try:
-            from render.infocard import create_infocard
-            infocard_body = "\n".join(f"• {p}" for p in points[:3]) if points else body[:280]
-            scratch_base = (
-                ROOT / "scratch"
-                if ROOT != Path(__file__).resolve().parent.parent
-                else settings.data_dir("scratch")
-            )
-            infocard_out = scratch_base / "infocards" / f"card_{today}_{slot_tag}.png"
-            card_path = create_infocard(
-                title=headline,
-                body=infocard_body,
-                tag=category,
+            from render.cards import generate_topic_cards
+            cards_out_dir = scratch_base / "cards" / f"{today}_{slot_tag}"
+            card_paths = generate_topic_cards(
+                topic_data,
+                out_dir=cards_out_dir,
                 author=author_handle,
-                output_path=infocard_out,
             )
+            media_paths = [str(p) for p in (card_paths or [])[:4] if p]
+        except Exception as exc:
+            print(f"  -> [WARN] Multi-card generation failed ({exc}); falling back to infocard.")
+            media_paths = []
+
+        if not media_paths:
+            try:
+                from render.infocard import create_infocard
+                infocard_body = "\n".join(f"• {p}" for p in points[:3]) if points else body[:280]
+                infocard_out = scratch_base / "infocards" / f"card_{today}_{slot_tag}.png"
+                card_path = create_infocard(
+                    title=headline,
+                    body=infocard_body,
+                    tag=category,
+                    author=author_handle,
+                    output_path=infocard_out,
+                )
+                media_paths = [str(card_path)]
+            except Exception as exc:
+                print(f"  -> [WARN] Infocard generation skipped ({exc}).")
+
+        if media_paths:
             for plat in infocard_platforms:
                 if plat in draft_payload["platforms"]:
-                    draft_payload["platforms"][plat]["media"] = [str(card_path)]
-        except Exception as exc:
-            print(f"  -> [WARN] Infocard generation skipped ({exc}).")
+                    draft_payload["platforms"][plat]["media"] = list(media_paths)
 
     if linkedin_media_mode == "carousel":
         try:

@@ -59,9 +59,34 @@ except ImportError:
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state.json"
-SHOTS = ROOT / "shots"
+_DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+ROOT = _DEFAULT_ROOT
+_DEFAULT_STATE = _DEFAULT_ROOT / "state.json"
+_DEFAULT_SHOTS = _DEFAULT_ROOT / "shots"
+STATE = _DEFAULT_STATE
+SHOTS = _DEFAULT_SHOTS
+
+
+def _state_path() -> Path:
+    if STATE != _DEFAULT_STATE:
+        return STATE
+    if ROOT != _DEFAULT_ROOT:
+        return ROOT / "state.json"
+    return settings.resolve_paths()["state"]
+
+
+def _shots_dir() -> Path:
+    if SHOTS != _DEFAULT_SHOTS:
+        return SHOTS
+    if ROOT != _DEFAULT_ROOT:
+        return ROOT / "shots"
+    return settings.resolve_paths()["shots"]
+
+
+def _swipe_dir() -> Path:
+    if ROOT != _DEFAULT_ROOT:
+        return ROOT / "swipe"
+    return settings.resolve_paths()["swipe"]
 
 # x.com/compose/post mounts the modal over the feed, so two composers can exist
 # in the DOM. Which one an unscoped query hits depends on mount order, so every
@@ -75,14 +100,14 @@ FILE_INPUT = 'input[type="file"][data-testid="fileInput"]'
 # ------------------------------------------------------------------ ledger
 
 def load_state() -> dict:
-    return ledger.load_state(STATE)
+    return ledger.load_state(_state_path())
 
 
 def _record_post(entry: dict, kind: str, match: dict | None, day: int | None) -> None:
     """Append under the ledger lock so a concurrent write is never erased."""
     if kind == "ai_update" and not match:
         entry["note"] = "NOT counted - verification failed, so the Day number was not consumed"
-    with ledger.state_transaction(STATE) as fresh:
+    with ledger.state_transaction(_state_path()) as fresh:
         fresh["posts"].append(entry)
         if kind == "ai_update" and match:
             fresh["ai_update_day"] = day
@@ -500,8 +525,9 @@ async def capture(what: str = "profile", h: str | None = None) -> dict:
     """
     h = h or handle()
     url = f"https://x.com/{h}" if what == "profile" else "https://x.com/compose/post"
-    SHOTS.mkdir(parents=True, exist_ok=True)
-    path = SHOTS / f"{what}.png"
+    shots_dir = _shots_dir()
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    path = shots_dir / f"{what}.png"
     page = await _open(url)
     try:
         await browser.settle_page(page, 4.0 if what == "profile" else 3.0)
@@ -521,6 +547,29 @@ async def capture(what: str = "profile", h: str | None = None) -> dict:
 
 
 # ------------------------------------------------------------------ posting
+
+async def _cdp_click_compose_trigger(page: Session) -> bool:
+    """Dispatch a real CDP mouse click on the side-nav compose trigger."""
+    pos_js = """
+    (() => {
+      const el = document.querySelector('[data-testid="SideNav_NewTweet_Button"]')
+        || document.querySelector('a[href="/compose/post"]');
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (!r || (!r.width && !r.height)) return null;
+      return {x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+    })()
+    """
+    pos = await page.eval(pos_js)
+    if not (pos and isinstance(pos, dict) and "x" in pos and "y" in pos):
+        return False
+    x, y = pos["x"], pos["y"]
+    await page.send("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+    await page.send("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button="left", clickCount=1)
+    await asyncio.sleep(0.1)
+    await page.send("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button="left", clickCount=1)
+    return True
+
 
 async def do_post(text: str, image: Path | None = None, kind: str = "value",
                   dry_run: bool = False, settle: float = 4.0,
@@ -543,7 +592,7 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
         state=st,
         platform="x",
         raise_on_error=True,
-        swipe_dir=ROOT / "swipe",
+        swipe_dir=_swipe_dir(),
         check_warmup=not dry_run,
     )
 
@@ -554,6 +603,7 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
             await page.send("Page.bringToFront")
         except Exception:
             pass
+        await page.send("Page.navigate", url="https://x.com/compose/post")
         await browser.settle_page(page, settle)
         info = await wait_login(page)
         if not info.get("logged_in"):
@@ -598,11 +648,19 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
                         "document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]')?.click()"
                     )
                 await asyncio.sleep(0.5)
+            if ready != "ready":
+                if await _cdp_click_compose_trigger(page):
+                    for _ in range(15):
+                        ready = await page.eval(COMPOSE_READY_JS)
+                        if ready == "ready":
+                            break
+                        await asyncio.sleep(0.5)
         if ready != "ready":
             try:
-                SHOTS.mkdir(parents=True, exist_ok=True)
+                shots_dir = _shots_dir()
+                shots_dir.mkdir(parents=True, exist_ok=True)
                 sdata = await page.send("Page.captureScreenshot", format="png")
-                (SHOTS / "x_no_editor.png").write_bytes(base64.b64decode(sdata["data"]))
+                (shots_dir / "x_no_editor.png").write_bytes(base64.b64decode(sdata["data"]))
             except Exception:
                 pass
             return {"error": f"X compose dialog not ready: {ready}",
@@ -627,8 +685,9 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
                     flush=True,
                 )
 
-        SHOTS.mkdir(parents=True, exist_ok=True)
-        shot = SHOTS / "compose.png"
+        shots_dir = _shots_dir()
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        shot = shots_dir / "compose.png"
         shotdata = await page.send("Page.captureScreenshot", format="png")
         shot.write_bytes(base64.b64decode(shotdata["data"]))
 
