@@ -279,17 +279,28 @@ def require_session(expect: str | None = None) -> dict:
 # ------------------------------------------------------------------ composer
 
 _FIND_COMPOSE_DIALOG_JS = r"""
+const findComposeEditor = (root) => root
+  ? (root.querySelector('[data-testid="tweetTextarea_0"]')
+     || root.querySelector('[role="textbox"][contenteditable="true"]')
+     || root.querySelector('textarea'))
+  : null;
 const findComposeDialog = () => {
   const dialogs = [...document.querySelectorAll('[role="dialog"]')];
   for (const d of dialogs) {
-    if (d.querySelector('[data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"]')) {
+    if (findComposeEditor(d)) {
       return d;
     }
   }
   return null;
 };
-const findComposeEditor = (root) => root
-  ? (root.querySelector('[data-testid="tweetTextarea_0"]') || root.querySelector('[role="textbox"][contenteditable="true"]'))
+const findPostButton = (root) => root
+  ? (root.querySelector('[data-testid="tweetButton"]')
+     || root.querySelector('button[data-testid*="tweetButton"]')
+     || root.querySelector('div[role="button"][data-testid*="tweetButton"]')
+     || [...root.querySelectorAll('button, div[role="button"]')].find(
+          b => (b.innerText || b.textContent || '').trim() === 'Post'
+        )
+     || null)
   : null;
 """
 
@@ -323,9 +334,7 @@ COMPOSE_STATE_JS = f"""
 (() => {{
 {_FIND_COMPOSE_DIALOG_JS}
   const root = findComposeDialog();
-  const btn = root ? (root.querySelector('[data-testid="tweetButton"]')
-    || root.querySelector('button[data-testid*="tweetButton"]')
-    || root.querySelector('div[role="button"][data-testid*="tweetButton"]')) : null;
+  const btn = findPostButton(root);
   const ed  = findComposeEditor(root);
   const toast = document.querySelector('[data-testid="toast"]');
   const txt = document.body ? document.body.innerText : '';
@@ -340,7 +349,7 @@ COMPOSE_STATE_JS = f"""
   const decoded = imgs.filter(i => i.naturalWidth > 0).length;
   return JSON.stringify({{
     has_editor: !!ed,
-    editor_text: ed ? (ed.innerText || '') : '',
+    editor_text: ed ? (typeof ed.value === 'string' ? ed.value : (ed.innerText || '')) : '',
     btn_found: !!btn,
     btn_disabled: btn ? (btn.getAttribute('aria-disabled') === 'true' || !!btn.disabled) : null,
     media_count: previews,
@@ -349,7 +358,7 @@ COMPOSE_STATE_JS = f"""
     // a Network.responseReceived check if a post ever ships without its media.
     uploading: imgs.length > 0 && decoded < imgs.length,
     toast: toast ? (toast.innerText || '').replace(/\\n/g,' ').slice(0,160) : null,
-    modal_open: !!document.querySelector('[aria-labelledby="modal-header"]'),
+    modal_open: !!root || !!document.querySelector('[aria-labelledby="modal-header"]'),
     sent: /Your post was sent/i.test(txt),
     error: (((toast ? toast.innerText : '') + ' ' + (document.querySelector('[aria-labelledby="modal-header"]')?.innerText || '')).match(/(Something went wrong|Whoops|Try again|exceeded|too long)[^\\n]{{0,90}}/i)||[''])[0].trim(),
     url: location.href,
@@ -369,6 +378,22 @@ async def _insert_text(page: Session, text: str) -> str:
     if state != "focused:true":
         await asyncio.sleep(0.4)
         await page.eval(FOCUS_JS)
+    pos_js = f"""
+    (() => {{
+{_FIND_COMPOSE_DIALOG_JS}
+      const root = findComposeDialog();
+      const el = findComposeEditor(root);
+      if (!el || el.tagName !== 'TEXTAREA') return null;
+      const r = el.getBoundingClientRect();
+      if (!r || (!r.width && !r.height)) return null;
+      return {{x: Math.round(r.left + Math.min(20, r.width / 2)), y: Math.round(r.top + Math.min(15, r.height / 2))}};
+    }})()
+    """
+    pos = await page.eval(pos_js)
+    if pos and isinstance(pos, dict) and "x" in pos and "y" in pos:
+        await page.send("Input.dispatchMouseEvent", type="mousePressed", x=pos["x"], y=pos["y"], button="left", clickCount=1)
+        await page.send("Input.dispatchMouseEvent", type="mouseReleased", x=pos["x"], y=pos["y"], button="left", clickCount=1)
+        await asyncio.sleep(0.2)
     await page.send("Input.insertText", text=text)
     await asyncio.sleep(0.8)
     # Read back through the same scoped lookup the focus used; reading a
@@ -395,6 +420,10 @@ async def _attach_images(page: Session, paths: list[Path]) -> str:
     node = await page.send(
         "DOM.querySelector", nodeId=doc["root"]["nodeId"], selector=f"{DIALOG} {FILE_INPUT}"
     )
+    if not node.get("nodeId"):
+        node = await page.send(
+            "DOM.querySelector", nodeId=doc["root"]["nodeId"], selector=f'{DIALOG} input[type="file"]'
+        )
     if not node.get("nodeId"):
         return "no-file-input"
     await page.send("DOM.setFileInputFiles", files=files, nodeId=node["nodeId"])
@@ -425,9 +454,7 @@ async def _click_post(page: Session) -> str:
 {_FIND_COMPOSE_DIALOG_JS}
                 const root = findComposeDialog();
                 if (!root) return null;
-                const btn = root.querySelector('[data-testid="tweetButton"]')
-                    || root.querySelector('button[data-testid*="tweetButton"]')
-                    || root.querySelector('div[role="button"][data-testid*="tweetButton"]');
+                const btn = findPostButton(root);
                 if (!btn) return null;
                 const r = btn.getBoundingClientRect();
                 return {{x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)}};
@@ -440,7 +467,7 @@ async def _click_post(page: Session) -> str:
             await page.send("Input.dispatchMouseEvent", type="mousePressed", x=pos["x"], y=pos["y"], button="left", clickCount=1)
             await asyncio.sleep(0.1)
             await page.send("Input.dispatchMouseEvent", type="mouseReleased", x=pos["x"], y=pos["y"], button="left", clickCount=1)
-            await page.eval(f"(() => {{ {_FIND_COMPOSE_DIALOG_JS} const root = findComposeDialog(); if (!root) return; const b = root.querySelector('[data-testid=\"tweetButton\"]') || root.querySelector('button[data-testid*=\"tweetButton\"]') || root.querySelector('div[role=\"button\"][data-testid*=\"tweetButton\"]'); if (b) b.click(); }})()")
+            await page.eval(f"(() => {{ {_FIND_COMPOSE_DIALOG_JS} const root = findComposeDialog(); if (!root) return; const b = findPostButton(root); if (b) b.click(); }})()")
             return "clicked"
 
     return "button never enabled"
@@ -634,7 +661,7 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
             await browser.settle_page(page, settle)
             for _ in range(15):
                 clicked = await page.eval(
-                    "(() => { const b = document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]'); if (b) { b.click(); return true; } return false; })()"
+                    "(() => { const b = document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]') || document.querySelector('a[href=\"/compose/post\"]'); if (b) { b.click(); return true; } return false; })()"
                 )
                 if clicked:
                     break
@@ -645,7 +672,7 @@ async def do_post(text: str, image: Path | None = None, kind: str = "value",
                     break
                 if ready == "no-dialog":
                     await page.eval(
-                        "document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]')?.click()"
+                        "(document.querySelector('[data-testid=\"SideNav_NewTweet_Button\"]') || document.querySelector('a[href=\"/compose/post\"]'))?.click()"
                     )
                 await asyncio.sleep(0.5)
             if ready != "ready":

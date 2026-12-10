@@ -382,6 +382,45 @@ class TestThreadsAdapter(unittest.TestCase):
         verified = self.adapter.verify(None, 'Here\'s why "Threads" readback works now.')
         self.assertTrue(verified)
 
+    @patch("adapters.threads.asyncio.sleep", new_callable=AsyncMock)
+    def test_attach_media_prefers_dialog_selector_and_falls_through_on_empty_preview(self, mock_sleep):
+        import asyncio
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            img = Path(tmp) / "card.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            mock_page = AsyncMock()
+            selectors_tried = []
+
+            async def fake_send(method, **kwargs):
+                if method == "DOM.getDocument":
+                    return {"root": {"nodeId": 1}}
+                if method == "DOM.querySelector":
+                    sel = kwargs["selector"]
+                    selectors_tried.append(sel)
+                    if sel == 'div[role="dialog"] input[type="file"][accept*="image"]':
+                        return {"nodeId": 10}
+                    if sel == 'div[role="dialog"] input[type="file"]':
+                        return {"nodeId": 20}
+                    return {"nodeId": 0}
+                return {}
+
+            mock_page.send.side_effect = fake_send
+            # 20 failed preview polls on nodeId=10, then 1 succeeding poll on nodeId=20
+            mock_page.eval.side_effect = ["0"] * 20 + ["1"]
+
+            ok = asyncio.run(self.adapter._attach_media(mock_page, [img]))
+            self.assertTrue(ok)
+            self.assertEqual(
+                selectors_tried,
+                [
+                    'div[role="dialog"] input[type="file"][accept*="image"]',
+                    'div[role="dialog"] input[type="file"]',
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

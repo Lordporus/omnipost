@@ -451,7 +451,14 @@ class ThreadsAdapter(PlatformAdapter):
                     await asyncio.sleep(0.5)
                     continue
 
-                for sel in ['input[type="file"][accept*="image"]', 'input[type="file"]']:
+                for sel in [
+                    'div[role="dialog"] input[type="file"][accept*="image"]',
+                    'div[role="dialog"] input[type="file"]',
+                    'div[role="menu"] input[type="file"][accept*="image"]',
+                    'div[role="menu"] input[type="file"]',
+                    'input[type="file"][accept*="image"]',
+                    'input[type="file"]',
+                ]:
                     try:
                         inp = await page.send(
                             "DOM.querySelector",
@@ -465,7 +472,7 @@ class ThreadsAdapter(PlatformAdapter):
                                 files=valid_files,
                                 nodeId=node_id,
                             )
-                            for _ in range(12):
+                            for _ in range(20):
                                 await asyncio.sleep(0.5)
                                 try:
                                     seen = int(await page.eval(PREVIEW_COUNT_JS) or "0")
@@ -473,7 +480,6 @@ class ThreadsAdapter(PlatformAdapter):
                                     seen = 0
                                 if seen >= len(valid_files):
                                     return True
-                            return False
                     except (CDPError, OSError, asyncio.TimeoutError, ValueError):
                         continue
             except (CDPError, OSError, ValueError):

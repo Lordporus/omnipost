@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import browser
+    from scripts import browser, settings
 except ImportError:
     import browser
+    import settings
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_OUT = ROOT / "shots" / "repo_preview.png"
+_DEFAULT_OUT = ROOT / "shots" / "repo_preview.png"
+DEFAULT_OUT = _DEFAULT_OUT
 VIEWPORT_WIDTH = 1280
 VIEWPORT_HEIGHT = 720
 _MIN_BODY_STDDEV = 8.0
@@ -183,7 +185,12 @@ def capture_repo_screenshot(
         parsed = urllib.parse.urlparse(cleaned_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return None
-        target_path = Path(out_path) if out_path is not None else DEFAULT_OUT
+        if out_path is not None:
+            target_path = Path(out_path)
+        elif DEFAULT_OUT != _DEFAULT_OUT:
+            target_path = DEFAULT_OUT
+        else:
+            target_path = settings.resolve_paths()["shots"] / "repo_preview.png"
 
         png_bytes: bytes | None = None
         try:

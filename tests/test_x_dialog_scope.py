@@ -251,6 +251,34 @@ class TestPostPathsAndCDPFallback(unittest.TestCase):
         self.assertIn("mouseReleased", mouse_types)
         self.assertTrue(all(m["x"] == 120 and m["y"] == 340 for m in page.mouse))
 
+    def test_xds_textarea_and_file_input_fallback(self):
+        self.assertIn("querySelector('textarea')", post._FIND_COMPOSE_DIALOG_JS)
+        self.assertIn("typeof ed.value === 'string'", post.COMPOSE_STATE_JS)
+        self.assertIn("findPostButton", post.COMPOSE_STATE_JS)
+
+        class _XDSPage(_Page):
+            async def send(self, method, **kwargs):
+                if method == "DOM.querySelector":
+                    self.selectors.append(kwargs["selector"])
+                    return {"nodeId": 0 if "fileInput" in kwargs["selector"] else 77}
+                return await super().send(method, **kwargs)
+
+        page = _XDSPage(pos={"x": 200, "y": 150})
+        with TemporaryDirectory() as tmp:
+            img = Path(tmp) / "card.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            with patch("asyncio.sleep", new=_no_sleep):
+                got = asyncio.run(post._insert_text(page, "hello xds"))
+                status = asyncio.run(post._attach_images(page, [img]))
+        self.assertEqual(got, "typed")
+        self.assertTrue(any(m["type"] == "mousePressed" and m["x"] == 200 for m in page.mouse))
+        self.assertEqual(status, "attached:1")
+        self.assertEqual(
+            page.selectors,
+            [f"{post.DIALOG} {post.FILE_INPUT}", f'{post.DIALOG} input[type="file"]'],
+        )
+        self.assertEqual(page.set_files[0]["nodeId"], 77)
+
 
 if __name__ == "__main__":
     unittest.main()
