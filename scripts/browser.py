@@ -43,6 +43,13 @@ class CDPError(RuntimeError):
     pass
 
 
+try:
+    from websockets.exceptions import WebSocketException as _WebSocketException
+except ImportError:  # pragma: no cover - optional at import time
+    class _WebSocketException(Exception):
+        pass
+
+
 def _env_var(key: str, profile: str | None = None) -> str:
     if settings._resolve_profile_name(profile) is not None:
         return settings.get_env(key, profile=profile)
@@ -280,19 +287,25 @@ class Session:
         return self
 
     async def __aexit__(self, *exc) -> None:
-        await self.ws.close()
+        try:
+            await self.ws.close()
+        except Exception:
+            pass
 
     async def send(self, method: str, **params) -> dict:
         self._id += 1
         mid = self._id
-        await self.ws.send(json.dumps({"id": mid, "method": method, "params": params}))
-        while True:
-            raw = await asyncio.wait_for(self.ws.recv(), timeout=60)
-            msg = json.loads(raw)
-            if msg.get("id") == mid:
-                if "error" in msg:
-                    raise CDPError(f"{method}: {msg['error']}")
-                return msg.get("result", {})
+        try:
+            await self.ws.send(json.dumps({"id": mid, "method": method, "params": params}))
+            while True:
+                raw = await asyncio.wait_for(self.ws.recv(), timeout=60)
+                msg = json.loads(raw)
+                if msg.get("id") == mid:
+                    if "error" in msg:
+                        raise CDPError(f"{method}: {msg['error']}")
+                    return msg.get("result", {})
+        except _WebSocketException as exc:
+            raise CDPError(f"{method}: {exc}") from exc
 
     async def eval(self, expression: str, await_promise: bool = False) -> Any:
         res = await self.send("Runtime.evaluate", expression=expression,
@@ -308,7 +321,7 @@ class Session:
             try:
                 if await self.eval("document.readyState") == "complete":
                     return
-            except (CDPError, OSError, asyncio.TimeoutError):
+            except (CDPError, OSError, asyncio.TimeoutError, _WebSocketException):
                 pass
             await asyncio.sleep(0.5)
 
@@ -380,7 +393,7 @@ async def settle_page(page: "Session", settle: float, timeout: float = 40) -> No
         try:
             if await page.eval("document.readyState") == "complete":
                 break
-        except (CDPError, OSError, asyncio.TimeoutError):
+        except (CDPError, OSError, asyncio.TimeoutError, _WebSocketException):
             pass
         await asyncio.sleep(0.4)
     await asyncio.sleep(settle)

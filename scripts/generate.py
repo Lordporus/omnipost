@@ -334,6 +334,38 @@ def _synthesize_github_repo_points(
     return points[:3]
 
 
+def _synthesize_github_repo_summary(
+    item: dict[str, Any],
+    title: str,
+    raw_summary: str,
+    repo_url: str,
+) -> str:
+    """Build a grounded summary for a GitHub repo item that lacks a feed summary."""
+    owner = ""
+    repo_name = ""
+    m = re.search(r"github\.com/([^/\s]+)/([^/\s?#]+)", repo_url, re.IGNORECASE)
+    if m:
+        owner = m.group(1)
+        repo_name = m.group(2).removesuffix(".git")
+    slug = f"{owner}/{repo_name}" if owner and repo_name else title
+    extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
+    language = str(item.get("language") or extra.get("language") or "").strip()
+    clean_raw = strip_external_urls(str(raw_summary or "")).strip()
+
+    parts: list[str] = []
+    if title:
+        parts.append(title.rstrip(".!?"))
+    if clean_raw and _normalise_point(clean_raw) != _normalise_point(title):
+        parts.append(clean_raw.rstrip(".!?"))
+    if owner and repo_name:
+        lang_note = f"{language} " if language else ""
+        parts.append(f"Open-source {lang_note}repository {slug} maintained by {owner} on GitHub")
+        parts.append(f"Inspect {slug} source code and tradeoffs directly in the {owner} repository")
+    else:
+        parts.append(f"Open-source repository {slug} with implementation details in the linked repo")
+    return ". ".join(p for p in parts if p) + "."
+
+
 def generate_heuristic_topic(
     kind: str,
     items: list[dict[str, Any]],
@@ -348,11 +380,24 @@ def generate_heuristic_topic(
     sorted_items = sorted(items, key=lambda x: int(x.get("score") or 0), reverse=True)
     top_item = sorted_items[0]
     title = strip_external_urls(str(top_item.get("title") or "Engineering Update").strip())
-    summary = _validate_summary(top_item, title, _summary_for_item(top_item))
     pillar = str(top_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
     explicit_repo_url = str(top_item.get("repo_url") or "").strip()
     repo_url = str(explicit_repo_url or top_item.get("url") or "").strip()
-    is_github_repo = pillar == "github_repo" or bool(explicit_repo_url)
+    has_repo_url = bool(explicit_repo_url) or bool(
+        re.search(r"github\.com/([^/\s]+)/([^/\s?#]+)", repo_url, re.IGNORECASE)
+    )
+    is_github_repo = pillar == "github_repo" or has_repo_url
+    raw_summary = _summary_for_item(top_item)
+    try:
+        summary = _validate_summary(top_item, title, raw_summary)
+    except TopicRejected:
+        if not (has_repo_url and title):
+            raise
+        summary = _validate_summary(
+            top_item,
+            title,
+            _synthesize_github_repo_summary(top_item, title, raw_summary, repo_url),
+        )
 
     points = extract_key_takeaways(
         summary,
@@ -658,7 +703,7 @@ def generate_topic_from_items(
         raise NoRelevantTopic(f"no_relevant_items: {details}")
 
     last_rejected: TopicRejected | None = None
-    for source_item, _res in accepted[:5]:
+    for source_item, _res in accepted:
         pillar = str(source_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
         repo_url = str(source_item.get("repo_url") or source_item.get("url") or "").strip()
 

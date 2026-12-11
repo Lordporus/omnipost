@@ -426,6 +426,105 @@ class TestThreadsAdapter(unittest.TestCase):
         self.assertIn("isFeedPlaceholder", threads_mod.SUBMIT_CONFIRMED_JS)
         self.assertIn("!isFeedPlaceholder", threads_mod.SUBMIT_CONFIRMED_JS)
 
+    def test_settle_page_ignores_websocket_connection_closed(self):
+        import asyncio
+        from websockets.exceptions import ConnectionClosedError
+        from scripts import browser
+
+        mock_page = AsyncMock()
+        mock_page.eval.side_effect = ConnectionClosedError(None, None)
+
+        with patch("scripts.browser.asyncio.sleep", new_callable=AsyncMock):
+            asyncio.run(browser.settle_page(mock_page, 0.0, timeout=0.5))
+
+    def test_session_send_wraps_websocket_connection_closed_as_cdp_error(self):
+        import asyncio
+        from websockets.exceptions import ConnectionClosedError
+        from scripts.browser import CDPError, Session
+
+        sess = Session("ws://127.0.0.1:9444/devtools/page/1")
+        sess.ws = AsyncMock()
+        sess.ws.send.side_effect = ConnectionClosedError(None, None)
+
+        with self.assertRaises(CDPError):
+            asyncio.run(sess.send("Runtime.evaluate", expression="1+1"))
+
+    @patch.object(ThreadsAdapter, "_async_verify", return_value=True)
+    @patch("adapters.threads.asyncio.sleep", new_callable=AsyncMock)
+    @patch("scripts.browser.ensure_chrome")
+    def test_publish_recovers_from_connection_closed_during_settle(
+        self, mock_ensure, mock_sleep, mock_verify
+    ):
+        from websockets.exceptions import ConnectionClosedError
+
+        dead_page = AsyncMock()
+        dead_page.eval.side_effect = ConnectionClosedError(None, None)
+
+        healthy_page = AsyncMock()
+        healthy_page.eval.side_effect = [
+            "complete",  # settle_page document.readyState
+            json.dumps({"loading": False, "button": True}),  # HYDRATED_JS
+            "clicked",  # TRIGGER_COMPOSER_JS
+            "focused",  # FOCUS_EDITOR_JS
+            json.dumps({"clicked": True}),  # SUBMIT_POST_JS
+            json.dumps({"editor_open": False, "posted": True}),  # SUBMIT_CONFIRMED_JS
+            "https://www.threads.net/@lordporus_ai/post/REC123",  # THREADS_PERMALINK_JS
+        ]
+
+        with patch("adapters.threads.ThreadsAdapter._open_stealth", side_effect=[dead_page, healthy_page]):
+            res = self.adapter.publish(PublishPayload(text="Recovered Threads post"))
+
+        self.assertTrue(res.success)
+        self.assertTrue(res.verified)
+        self.assertEqual(res.post_id, "REC123")
+        dead_page.__aexit__.assert_awaited()
+
+    @patch("adapters.threads.asyncio.sleep", new_callable=AsyncMock)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("scripts.browser.ensure_chrome")
+    def test_publish_returns_failure_when_connection_closed_persists(
+        self, mock_ensure, mock_settle, mock_sleep
+    ):
+        from websockets.exceptions import ConnectionClosedError
+
+        mock_settle.side_effect = ConnectionClosedError(None, None)
+        dead_page = AsyncMock()
+
+        with patch("adapters.threads.ThreadsAdapter._open_stealth", return_value=dead_page):
+            res = self.adapter.publish(PublishPayload(text="Persistent drop post"))
+
+        self.assertFalse(res.success)
+        self.assertIn("ConnectionClosedError", res.error or "")
+
+    @patch.object(ThreadsAdapter, "_async_verify", return_value=True)
+    @patch("adapters.threads.asyncio.sleep", new_callable=AsyncMock)
+    @patch("scripts.browser.ensure_chrome")
+    def test_publish_recovers_when_open_stealth_raises_connection_closed(
+        self, mock_ensure, mock_sleep, mock_verify
+    ):
+        from websockets.exceptions import ConnectionClosedError
+
+        healthy_page = AsyncMock()
+        healthy_page.eval.side_effect = [
+            "complete",  # settle_page document.readyState
+            json.dumps({"loading": False, "button": True}),  # HYDRATED_JS
+            "clicked",  # TRIGGER_COMPOSER_JS
+            "focused",  # FOCUS_EDITOR_JS
+            json.dumps({"clicked": True}),  # SUBMIT_POST_JS
+            json.dumps({"editor_open": False, "posted": True}),  # SUBMIT_CONFIRMED_JS
+            "https://www.threads.net/@lordporus_ai/post/OPEN123",  # THREADS_PERMALINK_JS
+        ]
+
+        with patch(
+            "adapters.threads.ThreadsAdapter._open_stealth",
+            side_effect=[ConnectionClosedError(None, None), healthy_page],
+        ):
+            res = self.adapter.publish(PublishPayload(text="Recovered open_stealth post"))
+
+        self.assertTrue(res.success)
+        self.assertTrue(res.verified)
+        self.assertEqual(res.post_id, "OPEN123")
+
 
 if __name__ == "__main__":
     unittest.main()

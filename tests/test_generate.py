@@ -162,3 +162,69 @@ def test_repurpose_preserves_platform_native_texts():
         assert text.rstrip().split()[-1].startswith("#"), platform
         assert count_for(platform, text) <= LIMITS[platform]["max"], platform
 
+
+def test_github_repo_without_summary_synthesizes_grounded_topic():
+    """HN/GitHub repo items with title + repo_url but no summary should succeed."""
+    item = {
+        "source": "hn",
+        "title": "Artex: AI autonomous penetration testing system",
+        "url": "https://github.com/example/artex",
+        "repo_url": "https://github.com/example/artex",
+        "pillar": "github_repo",
+        "score": 120,
+    }
+    topic = generate_topic_from_items("tech_insight", [item], use_llm=False, slot="13:00")
+    assert topic["headline"] == "Artex: AI autonomous penetration testing system"
+    assert topic["repo_url"] == "https://github.com/example/artex"
+    assert len(topic["points"]) == 3
+    assert len(topic["body"]) >= 40
+    assert topic["reply_text"]
+    assert topic["x"]
+    assert topic["threads"]
+    assert topic["linkedin"]
+    assert topic["bluesky"]
+
+
+def test_generate_topic_from_items_evaluates_past_top_five():
+    """Rejection of the top 5 accepted items must not prevent trying candidate #6."""
+    items = [
+        {
+            "source": "hn",
+            "title": f"Kubernetes distributed database latency architecture part {i}",
+            "url": f"https://example.com/post-{i}",
+            "score": 500 - i,
+        }
+        for i in range(5)
+    ]
+    items.append(
+        {
+            "source": "hn",
+            "title": "Postgres distributed query latency optimization in production",
+            "url": "https://example.com/postgres-opt",
+            "score": 100,
+            "extra": (
+                "The database planner now handles distributed joins with lower latency. "
+                "Teams can reduce query latency by using better statistics and avoiding "
+                "unnecessary distributed scans."
+            ),
+        }
+    )
+    topic = generate_topic_from_items("tech_insight", items, use_llm=False)
+    assert "Postgres" in topic["headline"]
+
+
+def test_title_only_non_repo_item_in_1300_slot_still_rejected():
+    """Slot 13:00 fallback pillar must not bypass missing_summary for non-repo items."""
+    from scripts.errors import TopicRejected
+
+    item = {
+        "source": "hn",
+        "title": "Kubernetes distributed database latency architecture",
+        "url": "https://example.com/article",
+        "score": 100,
+    }
+    with pytest.raises(TopicRejected) as exc:
+        generate_topic_from_items("tech_insight", [item], use_llm=False, slot="13:00")
+    assert exc.value.reason == "missing_summary"
+
+

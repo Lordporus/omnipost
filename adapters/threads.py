@@ -29,6 +29,12 @@ from adapters.base import (
 from scripts import browser, settings
 from scripts.browser import CDPError, Session
 
+try:
+    from websockets.exceptions import WebSocketException as _WebSocketException
+except ImportError:  # pragma: no cover - optional at import time
+    class _WebSocketException(Exception):
+        pass
+
 try:  # package import (tests, publish worker)
     from scripts.errors import MediaContractError
 except ImportError:  # direct script execution
@@ -427,17 +433,21 @@ class ThreadsAdapter(PlatformAdapter):
         ws = await browser.open_page(url)
         sess = Session(ws)
         page = await sess.__aenter__()
-        await page.send("Page.enable")
-        await page.send("Runtime.enable")
-        await page.send(
-            "Page.addScriptToEvaluateOnNewDocument",
-            source=STEALTH_JS + "\nwindow.addEventListener('beforeunload', (e) => { e.stopImmediatePropagation(); }, true);\n",
-        )
-        # The script only applies to documents created after it is registered, so
-        # the page must be (re)navigated here; otherwise the first load runs with
-        # navigator.webdriver visible.
-        await page.send("Page.navigate", url=url)
-        return page
+        try:
+            await page.send("Page.enable")
+            await page.send("Runtime.enable")
+            await page.send(
+                "Page.addScriptToEvaluateOnNewDocument",
+                source=STEALTH_JS + "\nwindow.addEventListener('beforeunload', (e) => { e.stopImmediatePropagation(); }, true);\n",
+            )
+            # The script only applies to documents created after it is registered, so
+            # the page must be (re)navigated here; otherwise the first load runs with
+            # navigator.webdriver visible.
+            await page.send("Page.navigate", url=url)
+            return page
+        except Exception:
+            await page.__aexit__(None, None, None)
+            raise
 
     async def _attach_media(self, page: Session, file_paths: list[Path] | Path) -> bool:
         """Attaches 1-3 local images to Threads composer via CDP DOM file input with polling retries."""
@@ -526,7 +536,7 @@ class ThreadsAdapter(PlatformAdapter):
         """Check whether Threads session is active in the automation browser."""
         try:
             return asyncio.run(self._async_check_session())
-        except (AdapterError, CDPError, OSError, asyncio.TimeoutError, RuntimeError, ValueError) as exc:
+        except (AdapterError, CDPError, OSError, asyncio.TimeoutError, RuntimeError, ValueError, _WebSocketException) as exc:
             return {
                 "ok": False,
                 "platform": "threads",
@@ -576,21 +586,37 @@ class ThreadsAdapter(PlatformAdapter):
     async def _async_publish(self, payload: PublishPayload) -> PublishResult:
         browser.ensure_chrome()
         base_url = self.get_base_url()
-        page = await self._open_stealth(base_url)
+        page: Session | None = None
         try:
-            await browser.settle_page(page, 4.0)
-
             # Threads renders its shell before the composer exists; touching it early
             # leaves a dead button. Wait for the button *and* for the loading skeleton
             # to clear, and report this separately from "button not found".
             hydrated = False
             st: dict[str, Any] = {}
-            for _ in range(60):
-                st = _threads_focus_data(await page.eval(HYDRATED_JS))
-                if st.get("button") and not st.get("loading"):
-                    hydrated = True
+            reconnects_left = 2
+            while True:
+                try:
+                    if page is None:
+                        page = await self._open_stealth(base_url)
+                    await browser.settle_page(page, 4.0)
+                    for _ in range(60):
+                        st = _threads_focus_data(await page.eval(HYDRATED_JS))
+                        if st.get("button") and not st.get("loading"):
+                            hydrated = True
+                            break
+                        await asyncio.sleep(0.5)
                     break
-                await asyncio.sleep(0.5)
+                except (CDPError, OSError, asyncio.TimeoutError, _WebSocketException):
+                    if page is not None:
+                        try:
+                            await page.__aexit__(None, None, None)
+                        except Exception:
+                            pass
+                        page = None
+                    if reconnects_left <= 0:
+                        raise
+                    reconnects_left -= 1
+                    await asyncio.sleep(1.0)
 
             if not hydrated:
                 arts = await capture_failure_artifacts(page, "threads")
@@ -799,11 +825,12 @@ class ThreadsAdapter(PlatformAdapter):
                 raw_response=raw_response,
             )
         finally:
-            try:
-                await page.eval("window.onbeforeunload = null;")
-            except Exception:
-                pass
-            await page.__aexit__(None, None, None)
+            if page is not None:
+                try:
+                    await page.eval("window.onbeforeunload = null;")
+                except Exception:
+                    pass
+                await page.__aexit__(None, None, None)
 
     async def _async_post_reply(self, post_url: str, reply_text: str) -> bool:
         """Best-effort Reply #1 on Threads after the main post is verified."""
@@ -841,11 +868,12 @@ class ThreadsAdapter(PlatformAdapter):
             await asyncio.sleep(2.0)
             return True
         finally:
-            try:
-                await page.eval("window.onbeforeunload = null;")
-            except Exception:
-                pass
-            await page.__aexit__(None, None, None)
+            if page is not None:
+                try:
+                    await page.eval("window.onbeforeunload = null;")
+                except Exception:
+                    pass
+                await page.__aexit__(None, None, None)
 
     def publish(self, payload: PublishPayload) -> PublishResult:
         """Publish post text and media to Threads via CDP."""
@@ -864,7 +892,7 @@ class ThreadsAdapter(PlatformAdapter):
                     "context": dict(exc.context),
                 },
             )
-        except (CDPError, OSError, asyncio.TimeoutError) as exc:
+        except (CDPError, OSError, asyncio.TimeoutError, _WebSocketException) as exc:
             return PublishResult(
                 platform="threads",
                 success=False,
@@ -924,7 +952,7 @@ class ThreadsAdapter(PlatformAdapter):
                 return False
             finally:
                 await page.__aexit__(None, None, None)
-        except (CDPError, OSError, asyncio.TimeoutError):
+        except (CDPError, OSError, asyncio.TimeoutError, _WebSocketException):
             return False
 
     def verify(self, post_id: str | None, text_snippet: str) -> bool:
