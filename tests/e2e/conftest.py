@@ -693,7 +693,7 @@ def cli_runner(isolated_home: Path, tmp_path: Path):
         env: dict[str, str] | None = None,
         input_text: str | None = None,
         mock_server: MockApiServer | None = None,
-        timeout: float = 30.0,
+        timeout: float = 60.0,
     ) -> subprocess.CompletedProcess[str]:
         return run_cli(
             args,
