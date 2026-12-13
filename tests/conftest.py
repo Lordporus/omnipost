@@ -45,6 +45,6 @@ def bypass_license_gating_in_non_license_tests(request, monkeypatch):
     """Allow non-license unit/E2E tests (MCP, --profile) to run without an active license."""
     if "test_license_and_profiles" in request.module.__name__:
         return
-    if "test_f2_" in request.node.name or "license" in request.node.name.lower():
+    if "test_f2_" in request.node.name or "test_t4_workflow2" in request.node.name:
         return
     monkeypatch.setenv("OMNIPOST_LICENSE_BYPASS", "1")
