@@ -623,23 +623,24 @@ def test_classify_and_draft_replies_multi_batch_40_loads_voice_samples_and_poten
     assert "[19]" in prompt_1 and "[20]" not in prompt_1
     assert "[19]" in prompt_2 and "[20]" not in prompt_2
 
-    # Humanized voice & prompt rule checks
+    # Grounded Read -> Reason -> Reply prompt checks (no forced buzzwords)
     assert "Pragmatic Staff Engineer" in sys_sent
     assert "Day 5 of voice AI latency receipts" in sys_sent
     assert "potential_score" in sys_sent
-    for term in (
+    assert "core_point" in sys_sent
+    assert "reply_angle" in sys_sent
+    assert sys_sent.index('"core_point"') < sys_sent.index('"suggested_reply"')
+    assert sys_sent.index('"reply_angle"') < sys_sent.index('"suggested_reply"')
+    assert "looking for a job" in sys_sent.lower()
+    for banned_buzzword in (
         "sub-300ms WebSocket streaming",
         "TTFB budget",
         "barge-in recovery",
         "webhook idempotency",
         "dead-letter retries",
-        "deterministic guardrails",
         "state-machine handoffs",
-        "shadow-mode evals",
-        "structured tool-calling",
     ):
-        assert term in sys_sent
-    assert "Built a similar setup recently" in sys_sent
+        assert banned_buzzword not in sys_sent
 
     assert len(out) == 3
     assert out[0]["intent"] == "LEAD_HELP"
@@ -648,20 +649,14 @@ def test_classify_and_draft_replies_multi_batch_40_loads_voice_samples_and_poten
 
 
 def test_deterministic_reply_hint_and_fallback_playbooks():
-    lead_voice = radar._deterministic_reply_hint("Help with Twilio voice latency?", intent="LEAD_HELP")
-    viral_n8n = radar._deterministic_reply_hint("n8n webhook retries under load", intent="VIRAL_REACH")
-
-    assert "Built a similar setup recently" in lead_voice
-    assert "sub-300ms" in lead_voice or "TTFB budget" in lead_voice
-    assert "#" not in lead_voice
-    assert "webhook idempotency" in viral_n8n
-    assert "?" in viral_n8n
-    assert "delve" not in viral_n8n.lower()
+    assert radar._deterministic_reply_hint("Help with Twilio voice latency?", intent="LEAD_HELP") == ""
+    assert radar._deterministic_reply_hint("n8n webhook retries under load", intent="VIRAL_REACH") == ""
 
     candidates = [
         {"platform": "x", "url": "https://x.com/a/status/1", "text": "Voice AI benchmark dropped 30%", "score": 90.0, "age_hours": 4.0},
         {"platform": "linkedin", "url": "https://www.linkedin.com/feed/update/urn:li:activity:1/", "text": "Looking for anyone built an n8n + Twilio voice agent?", "score": 10.0, "age_hours": 4.0},
         {"platform": "threads", "url": "https://www.threads.com/@c/post/1", "text": "Just ate lunch at the park", "score": 500.0, "age_hours": 4.0},
+        {"platform": "x", "url": "https://x.com/job/status/2", "text": "Looking for a job in Ethereum... I know n8n and AI agents, hire me!", "score": 40.0, "age_hours": 2.0},
     ]
 
     with patch("scripts.radar.llm.call_llm_api") as mock_call:
@@ -670,8 +665,10 @@ def test_deterministic_reply_hint_and_fallback_playbooks():
     assert len(no_llm_out) == 2
     assert no_llm_out[0]["intent"] == "LEAD_HELP"
     assert no_llm_out[0]["platform"] == "linkedin"
-    assert "Built a similar setup recently" in no_llm_out[0]["suggested_reply"]
+    assert no_llm_out[0]["suggested_reply"] == ""
     assert no_llm_out[1]["intent"] == "VIRAL_REACH"
+    assert no_llm_out[1]["suggested_reply"] == ""
+    assert all("job" not in it["url"] for it in no_llm_out)
 
     with patch("scripts.radar.llm.resolve_provider", return_value="gemini"), \
          patch("scripts.radar.llm.resolve_api_key", return_value="fake-key"), \
@@ -679,6 +676,7 @@ def test_deterministic_reply_hint_and_fallback_playbooks():
         err_out = radar.classify_and_draft_replies(candidates, voice_profile="Direct", use_llm=True)
     assert len(err_out) == 2
     assert err_out[0]["intent"] == "LEAD_HELP"
+    assert err_out[0]["suggested_reply"] == ""
 
 
 # ---------------------------------------------------------------------------
@@ -846,3 +844,133 @@ def test_x_snowflake_iso_decodes_status_timestamp():
     ts = radar._x_snowflake_iso("https://x.com/DamianoNotes/status/2132060145362305428")
     assert ts.startswith("2026-12-13T10:28:45")
     assert radar._x_snowflake_iso("https://x.com/u/status/123") == ""
+
+
+def test_build_classifier_prompts_includes_author_and_800_char_context():
+    long_text = ("A" * 500) + " tail-detail-750"
+    batch = [
+        {
+            "platform": "linkedin",
+            "author": "Jane Founder",
+            "score": 42.0,
+            "age_label": "2h ago",
+            "metrics": "3 comments, 12 reactions",
+            "text": long_text,
+        }
+    ]
+    _sys, user_prompt = radar._build_classifier_prompts(batch, voice_profile="Direct")
+    assert "Jane Founder" in user_prompt
+    assert "tail-detail-750" in user_prompt
+    assert len(long_text) <= 800
+
+
+def test_parse_classifier_response_preserves_reasoning_and_empty_reply():
+    batch = [
+        {"platform": "x", "url": "https://x.com/u/status/1", "text": "Need help with $30k n8n build", "score": 10.0, "age_hours": 1.0},
+        {"platform": "x", "url": "https://x.com/u/status/2", "text": "Open to work! Hire me for AI", "score": 20.0, "age_hours": 1.0},
+    ]
+    raw = json.dumps({
+        "items": [
+            {
+                "index": 0,
+                "intent": "LEAD_HELP",
+                "potential_score": 9,
+                "core_point": "Scoping a $30k n8n automation build",
+                "reply_angle": "Share scoping milestones",
+                "suggested_reply": "",
+            },
+            {
+                "index": 1,
+                "intent": "NOISE",
+                "potential_score": 1,
+                "core_point": "Job seeker",
+                "reply_angle": "",
+                "suggested_reply": "",
+            },
+        ]
+    })
+    kept = radar._parse_classifier_response(raw, batch)
+    assert len(kept) == 1
+    assert kept[0]["core_point"] == "Scoping a $30k n8n automation build"
+    assert kept[0]["reply_angle"] == "Share scoping milestones"
+    assert kept[0]["reason"] == "Scoping a $30k n8n automation build"
+    assert kept[0]["suggested_reply"] == ""
+
+
+def test_format_radar_digest_and_cli_render_trimmed_post_and_draft_manually(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    long_post = "Voice AI " + ("x" * 400) + " end-marker"
+    digest = radar._format_radar_digest(
+        [
+            {
+                "platform": "bluesky",
+                "intent": "VIRAL_REACH",
+                "priority_score": 65.0,
+                "priority_tier": "⚡ P2 HIGH",
+                "age_label": "2h ago",
+                "url": "https://bsky.app/profile/b.bsky.social/post/1",
+                "text": long_post,
+                "suggested_reply": "",
+            }
+        ],
+        per_platform_counts={"x": 0, "linkedin": 0, "threads": 0, "bluesky": 1},
+    )
+    assert "end-marker" not in digest
+    assert "..." in digest
+    assert "Reply idea: (Draft manually)" in digest
+
+    monkeypatch.setattr(radar.settings, "resolve_paths", lambda: {"root": tmp_path})
+    fresh_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    bsky_items = [
+        {
+            "platform": "bluesky",
+            "author": "b.bsky.social",
+            "url": "https://bsky.app/profile/b.bsky.social/post/9",
+            "text": long_post,
+            "metrics": "2 likes",
+            "score": 6.0,
+            "created_at": fresh_ts,
+        }
+    ]
+    with patch("scripts.radar.browser.alive", return_value=False), \
+         patch("scripts.radar.settings.load", return_value={}), \
+         patch("scripts.radar._collect_bluesky_radar", AsyncMock(return_value=bsky_items)):
+        code = radar.run_radar(limit=4, telegram=False, platforms=["bluesky"], use_llm=False)
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "Reply:   (Draft manually)" in out
+    assert "end-marker" not in out
+
+
+@pytest.mark.asyncio
+async def test_collect_bluesky_radar_preserves_up_to_800_chars():
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    fresh_ts = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    long_text = ("Voice AI " * 70) + "marker-at-end"
+    assert 600 < len(long_text) <= 800
+
+    def fake_atproto(endpoint, payload=None, token=None, timeout=15.0):
+        if endpoint == "com.atproto.server.createSession":
+            return {"accessJwt": "jwt-123", "did": "did:plc:self", "handle": "me.bsky.social"}
+        return {
+            "posts": [
+                {
+                    "uri": "at://did:plc:abc/app.bsky.feed.post/3kxyz",
+                    "author": {"handle": "builder.bsky.social"},
+                    "record": {"text": long_text, "createdAt": fresh_ts},
+                    "likeCount": 5,
+                    "repostCount": 1,
+                    "replyCount": 2,
+                }
+            ]
+        }
+
+    cfg = {"platforms": {"bluesky": {"identifier": "me.bsky.social"}}}
+    with patch("scripts.radar.profile_audit._atproto_request", side_effect=fake_atproto), \
+         patch("scripts.radar.settings.get_env", return_value="cred"):
+        items = await radar._collect_bluesky_radar(limit=5, own_handle="me.bsky.social", cfg=cfg, now=now)
+
+    assert len(items) == 1
+    assert "marker-at-end" in items[0]["text"]
+    assert len(items[0]["text"]) == len(long_text.strip())
