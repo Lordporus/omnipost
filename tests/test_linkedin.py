@@ -180,6 +180,95 @@ class TestLinkedInAdapter(unittest.TestCase):
         self.assertTrue(res.verified)
         mock_verify.assert_not_called()
 
+    @patch.object(LinkedInAdapter, "_check_rate_limit", return_value=(True, None))
+    @patch.object(LinkedInAdapter, "_async_verify", return_value=True)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.linkedin.LinkedInAdapter._open_stealth")
+    @patch("scripts.browser.ensure_chrome")
+    def test_composer_recovers_after_no_editor_via_reload_and_retrigger(
+        self, mock_ensure, mock_open, mock_settle, mock_verify, mock_rate
+    ):
+        mock_page = AsyncMock()
+        mock_page.eval.side_effect = [
+            None,  # input/change dispatch eval
+            json.dumps({"clicked": True}),  # SUBMIT_POST_JS
+            "success_toast_detected",  # TOAST_QUERY_JS
+        ]
+        mock_open.return_value = mock_page
+
+        with patch.object(
+            LinkedInAdapter,
+            "_trigger_composer",
+            new=AsyncMock(
+                side_effect=[
+                    {"result": "clicked", "selector": 'button[id*="share-box"]', "candidates": 1},
+                    {"result": "clicked", "selector": 'button[id*="share-box"]', "candidates": 1},
+                ]
+            ),
+        ) as mock_trigger, patch.object(
+            LinkedInAdapter,
+            "_wait_for_composer_editor",
+            new=AsyncMock(side_effect=["no_editor", "focused"]),
+        ) as mock_wait:
+            payload = PublishPayload(text="Recovery after stuck skeleton modal.")
+            res = self.adapter.publish(payload)
+
+        self.assertTrue(res.success)
+        self.assertTrue(res.verified)
+        self.assertEqual(mock_trigger.await_count, 2)
+        self.assertEqual(mock_wait.await_count, 2)
+        mock_page.send.assert_any_call("Page.navigate", url="https://www.linkedin.com/feed/")
+        self.assertEqual(mock_settle.await_count, 2)
+        mock_page.send.assert_any_call(
+            "Input.insertText", text="Recovery after stuck skeleton modal."
+        )
+
+    @patch.object(LinkedInAdapter, "_check_rate_limit", return_value=(True, None))
+    @patch("adapters.linkedin.capture_failure_artifacts", new_callable=AsyncMock)
+    @patch("scripts.browser.settle_page", new_callable=AsyncMock)
+    @patch("adapters.linkedin.LinkedInAdapter._open_stealth")
+    @patch("scripts.browser.ensure_chrome")
+    def test_composer_fails_closed_after_all_retries_exhausted(
+        self, mock_ensure, mock_open, mock_settle, mock_artifacts, mock_rate
+    ):
+        import asyncio
+        from scripts.errors import ComposerOpenError
+
+        mock_page = AsyncMock()
+        mock_open.return_value = mock_page
+        mock_artifacts.return_value = {"screenshot": "/tmp/linkedin_fail.png"}
+
+        with patch.object(
+            LinkedInAdapter,
+            "_trigger_composer",
+            new=AsyncMock(
+                return_value={"result": "clicked", "selector": 'button[id*="share-box"]', "candidates": 1}
+            ),
+        ) as mock_trigger, patch.object(
+            LinkedInAdapter,
+            "_wait_for_composer_editor",
+            new=AsyncMock(side_effect=["no_editor", "dialog_without_editor", "no_editor"]),
+        ) as mock_wait:
+            payload = PublishPayload(text="Stuck modal fail-closed test.")
+            with self.assertRaises(ComposerOpenError) as raised:
+                asyncio.run(self.adapter._async_publish(payload))
+
+        err = raised.exception
+        self.assertEqual(err.platform, "linkedin")
+        self.assertEqual(err.stage, "composer_ready")
+        self.assertEqual(err.artifacts, {"screenshot": "/tmp/linkedin_fail.png"})
+        self.assertEqual(err.context.get("focus_status"), "no_editor")
+        self.assertEqual(err.context.get("attempts"), 3)
+        self.assertEqual(mock_trigger.await_count, 3)
+        self.assertEqual(mock_wait.await_count, 3)
+        mock_artifacts.assert_awaited_once_with(mock_page, "linkedin")
+
+    def test_focus_editor_js_distinguishes_no_dialog_and_dialog_without_editor(self):
+        from adapters.linkedin import FOCUS_EDITOR_JS
+
+        self.assertIn("no_dialog", FOCUS_EDITOR_JS)
+        self.assertIn("dialog_without_editor", FOCUS_EDITOR_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -359,3 +359,72 @@ def test_due_checks_every_platform_and_alerts_once(tmp_path, monkeypatch):
     assert len(alerts) == 1
 
 
+def test_populate_daily_plan_blocks_14_day_repeat_topics(tmp_path):
+    """Strict 14-day topic dedup blocks swipe items already posted in state.json."""
+    from datetime import datetime, timezone
+    from scripts import generate
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "posts": [
+                    {
+                        "date": today,
+                        "headline": "Inside Lovable: Engineering the $13B Vibe Coding Machine",
+                        "url": "https://example.com/lovable-engineering",
+                    },
+                    {
+                        "date": today,
+                        "headline": "BaaRai/ARTEX: Autonomous routing engine",
+                        "repo_url": "https://github.com/BaaRai/ARTEX",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    drafts_dir = tmp_path / "drafts"
+    drafts_dir.mkdir()
+
+    fps = generate.load_recent_topic_fingerprints(days=14, state_path=state_file, drafts_dir=drafts_dir)
+    swipe_items = [
+        {"title": "Inside Lovable: Engineering the $13B Vibe Coding Machine", "url": "https://other.example/lovable", "score": 200},
+        {"title": "Star BaaRai / ARTEX", "url": "https://github.com/BaaRai/ARTEX", "score": 180},
+        {"title": "Voice AI Twilio barge-in latency fix", "url": "https://example.com/voice-ai-fix", "score": 150},
+    ]
+
+    plan_data = {
+        "date": today,
+        "slots": [{"slot": "13:00", "kind": "value", "text": "", "due_at": f"{today}T13:15:00"}],
+    }
+    captured_items = []
+
+    def fake_gen(kind, items, **kwargs):
+        captured_items.append([i["title"] for i in items])
+        return {
+            "headline": "Voice AI Twilio barge-in latency fix",
+            "body": "Cut Twilio Voice AI turn latency from 920ms to 380ms using streaming STT.",
+            "points": ["Streaming STT cut 540ms", "Twilio Media Streams buffer tuned to 20ms"],
+            "takeaway": "Measure p95 turn latency before adding another agent.",
+            "category": "TECH",
+            "repo_url": "https://example.com/voice-ai-fix",
+        }
+
+    with patch("scripts.generate.load_recent_topic_fingerprints", return_value=fps), \
+         patch("scripts.generate.generate_topic_from_items", side_effect=fake_gen), \
+         patch("scripts.repurpose.repurpose_topic") as mock_repurpose:
+        mock_repurpose.return_value = {
+            "x": {"text": "X copy", "enabled": True},
+            "bluesky": {"text": "Bsky copy", "enabled": True},
+            "linkedin": {"text": "LI copy", "enabled": True},
+            "threads": {"text": "Threads copy", "enabled": True},
+        }
+        updated = populate_daily_plan(plan_data, swipe_items=swipe_items)
+
+    assert captured_items == [["Voice AI Twilio barge-in latency fix"]]
+    assert updated["slots"][0]["headline"] == "Voice AI Twilio barge-in latency fix"
+
+
+

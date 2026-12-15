@@ -270,6 +270,18 @@ TRIGGER_COMPOSER_JS = r"""
         || target;
     }
     if (!target) return null;
+    const rect = target.getBoundingClientRect();
+    const style = window.getComputedStyle(target);
+    const visible = rect.width > 0 && rect.height > 0
+      && style.display !== 'none'
+      && style.visibility !== 'hidden'
+      && style.opacity !== '0'
+      && style.pointerEvents !== 'none';
+    const enabled = !target.disabled
+      && target.getAttribute('aria-disabled') !== 'true';
+    if (!visible || !enabled) {
+      return {result: 'not_ready', selector: selector, candidates: candidates};
+    }
     try { target.scrollIntoView({block: 'center', inline: 'nearest'}); } catch (e) {}
     try {
       const r = target.getBoundingClientRect();
@@ -291,6 +303,8 @@ TRIGGER_COMPOSER_JS = r"""
     return {result: 'clicked', selector: selector, candidates: candidates};
   };
 
+  let notReady = null;
+
   // Check for exact "start a post" clickable element first
   const allCandidates = [...document.querySelectorAll('button, [role="button"], div')];
   for (const n of allCandidates) {
@@ -298,7 +312,8 @@ TRIGGER_COMPOSER_JS = r"""
     const aria = (n.getAttribute('aria-label') || '').trim().toLowerCase();
     if (txt === 'start a post' || aria === 'start a post' || txt === 'create a post') {
       const clicked = clickNode(n, 'exact:start_a_post', 1);
-      if (clicked) return clicked;
+      if (clicked && clicked.result === 'clicked') return clicked;
+      if (clicked && !notReady) notReady = clicked;
     }
   }
 
@@ -306,7 +321,8 @@ TRIGGER_COMPOSER_JS = r"""
     const nodes = [...document.querySelectorAll(selector)];
     if (!nodes.length) continue;
     const clicked = clickNode(nodes[0], selector, nodes.length);
-    if (clicked) return clicked;
+    if (clicked && clicked.result === 'clicked') return clicked;
+    if (clicked && !notReady) notReady = clicked;
   }
 
   const labelOf = (node) => (
@@ -334,9 +350,11 @@ TRIGGER_COMPOSER_JS = r"""
 
   if (candidates.length) {
     const clicked = clickNode(candidates[0], 'text:start-a-post', candidates.length);
-    if (clicked) return clicked;
+    if (clicked && clicked.result === 'clicked') return clicked;
+    if (clicked && !notReady) notReady = clicked;
   }
 
+  if (notReady) return notReady;
   return {result: 'not_found', selector: null, candidates: candidates.length};
 })()
 """
@@ -356,7 +374,7 @@ FOCUS_EDITOR_JS = r"""
       || root.querySelector('div[contenteditable="true"]');
     if (ed) break;
   }
-  if (!ed) return 'no_editor';
+  if (!ed) return dialog ? 'dialog_without_editor' : 'no_dialog';
 
   const rect = ed.getBoundingClientRect();
   const style = window.getComputedStyle(ed);
@@ -833,10 +851,26 @@ class LinkedInAdapter(PlatformAdapter):
             await capture_failure_artifacts(page, "linkedin")
             return False
 
-    async def _trigger_composer(self, page: Session) -> dict[str, Any]:
-        """Click the scoped share-box trigger and return selector diagnostics."""
-        raw = await page.eval(TRIGGER_COMPOSER_JS)
-        return _trigger_diagnostics(raw)
+    async def _trigger_composer(
+        self,
+        page: Session,
+        attempts: int = 10,
+        interval: float = 0.5,
+    ) -> dict[str, Any]:
+        """Wait for the share-box trigger to be ready/interactive, click it, and return diagnostics."""
+        diag: dict[str, Any] = {"result": "not_found", "selector": None, "candidates": 0}
+        for attempt in range(attempts):
+            if attempt:
+                await asyncio.sleep(interval)
+            try:
+                raw = await page.eval(TRIGGER_COMPOSER_JS)
+            except (CDPError, OSError, asyncio.TimeoutError) as exc:
+                diag = {"result": f"eval_error:{exc}", "selector": None, "candidates": 0}
+                continue
+            diag = _trigger_diagnostics(raw)
+            if diag.get("result") == "clicked":
+                return diag
+        return diag
 
     async def _wait_for_composer_editor(
         self,
@@ -860,7 +894,7 @@ class LinkedInAdapter(PlatformAdapter):
             if last_status == "focused":
                 return last_status
 
-        if last_status == "no_editor" and extra_attempts > 0:
+        if last_status in ("no_editor", "dialog_without_editor") and extra_attempts > 0:
             try:
                 share_compose_open = bool(await page.eval(SHARE_COMPOSE_OPEN_JS))
             except (CDPError, OSError, asyncio.TimeoutError):
@@ -903,7 +937,37 @@ class LinkedInAdapter(PlatformAdapter):
                 pass
             await browser.settle_page(page, 4.0)
 
-            trigger = await self._trigger_composer(page)
+            # Retry trigger + editor focus on a bounded loop: LinkedIn's composer
+            # modal can open in a stuck grey skeleton state that never mounts an
+            # editor until the feed is reloaded and re-triggered.
+            trigger: dict[str, Any] = {"result": "not_found", "selector": None, "candidates": 0}
+            focus_status = "no_dialog"
+            max_composer_attempts = 3
+            for attempt in range(max_composer_attempts):
+                if attempt > 0:
+                    try:
+                        await page.send("Page.navigate", url="https://www.linkedin.com/feed/")
+                        await browser.settle_page(page, 4.0)
+                    except (CDPError, OSError, asyncio.TimeoutError):
+                        pass
+                    try:
+                        await page.send("Page.bringToFront")
+                    except Exception:
+                        pass
+
+                trigger = await self._trigger_composer(page)
+                if trigger.get("result") != "clicked":
+                    focus_status = "trigger_failed"
+                    continue
+
+                focus_status = await self._wait_for_composer_editor(
+                    page,
+                    attempts=20,
+                    interval=0.5,
+                )
+                if focus_status == "focused":
+                    break
+
             if trigger.get("result") != "clicked":
                 artifacts = await capture_failure_artifacts(page, "linkedin")
                 raise ComposerOpenError(
@@ -919,10 +983,9 @@ class LinkedInAdapter(PlatformAdapter):
                     selectors=LINKEDIN_COMPOSER_SELECTORS,
                     candidates=int(trigger.get("candidates") or 0),
                     artifacts=artifacts,
-                    context={"trigger": trigger},
+                    context={"trigger": trigger, "attempts": max_composer_attempts},
                 )
 
-            focus_status = await self._wait_for_composer_editor(page)
             if focus_status != "focused":
                 artifacts = await capture_failure_artifacts(page, "linkedin")
                 raise ComposerOpenError(
@@ -934,7 +997,11 @@ class LinkedInAdapter(PlatformAdapter):
                     selectors=LINKEDIN_COMPOSER_SELECTORS,
                     candidates=int(trigger.get("candidates") or 0),
                     artifacts=artifacts,
-                    context={"trigger": trigger, "focus_status": focus_status},
+                    context={
+                        "trigger": trigger,
+                        "focus_status": focus_status,
+                        "attempts": max_composer_attempts,
+                    },
                 )
 
             # 2. Resolve media precedence, then attach exactly one media mode.

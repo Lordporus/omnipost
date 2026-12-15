@@ -191,6 +191,19 @@ def populate_daily_plan(
     } or set(HUMANITY_PLATFORMS)
     seen_content: set[str] = set()
     seen_bullets: set[str] = set()
+    try:
+        recent_fps: set[str] = generate.load_recent_topic_fingerprints(days=14)
+    except Exception:
+        recent_fps = set()
+
+    if swipe_items and recent_fps:
+        unseen_swipe = generate.filter_unseen_items(swipe_items, recent_fps, allow_fallback=False)
+        if len(unseen_swipe) < len(swipe_items):
+            print(
+                f"[PIPELINE] 14-day topic dedup filtered {len(swipe_items) - len(unseen_swipe)} "
+                f"previously posted item(s); {len(unseen_swipe)} remaining."
+            )
+        swipe_items = unseen_swipe
 
     for idx, slot_data in enumerate(plan.get("slots", [])):
         # If text is already populated, skip overwriting unless force is True
@@ -248,7 +261,11 @@ def populate_daily_plan(
 
             content_hash = generate.content_fingerprint(topic)
             bullet_hash = generate.bullet_fingerprint(topic)
-            if content_hash in seen_content or bullet_hash in seen_bullets:
+            if (
+                content_hash in seen_content
+                or bullet_hash in seen_bullets
+                or generate.is_topic_recently_seen(topic, recent_fps)
+            ):
                 headline = str(topic.get("headline") or "")[:80]
                 duplicate_seen = True
                 rejections.append(f"duplicate_slot_content:{headline}")
@@ -334,6 +351,14 @@ def populate_daily_plan(
 
         seen_content.add(content_hash)
         seen_bullets.add(bullet_hash)
+        for dedup_val, extract_fp in (
+            (topic.get("headline"), True),
+            (topic.get("repo_url"), False),
+            (topic.get("url"), False),
+            (topic.get("reply_text"), False),
+        ):
+            if dedup_val:
+                generate._collect_dedup_tokens(dedup_val, recent_fps, extract_text_fp=extract_fp)
         slot_data["text"] = poly_data["x"]["text"]
         slot_data["headline"] = topic["headline"]
         slot_data["platforms"] = poly_data

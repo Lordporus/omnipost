@@ -379,7 +379,13 @@ def generate_heuristic_topic(
     # Sort items by score/relevance
     sorted_items = sorted(items, key=lambda x: int(x.get("score") or 0), reverse=True)
     top_item = sorted_items[0]
-    title = strip_external_urls(str(top_item.get("title") or "Engineering Update").strip())
+    try:
+        from scripts.llm import sanitize_scrape_boilerplate
+    except ImportError:
+        from llm import sanitize_scrape_boilerplate
+    title = sanitize_scrape_boilerplate(
+        strip_external_urls(str(top_item.get("title") or "Engineering Update").strip())
+    ) or "Engineering Update"
     pillar = str(top_item.get("pillar") or pillar_for_slot(slot, date_str)).strip()
     explicit_repo_url = str(top_item.get("repo_url") or "").strip()
     repo_url = str(explicit_repo_url or top_item.get("url") or "").strip()
@@ -387,7 +393,7 @@ def generate_heuristic_topic(
         re.search(r"github\.com/([^/\s]+)/([^/\s?#]+)", repo_url, re.IGNORECASE)
     )
     is_github_repo = pillar == "github_repo" or has_repo_url
-    raw_summary = _summary_for_item(top_item)
+    raw_summary = sanitize_scrape_boilerplate(_summary_for_item(top_item))
     try:
         summary = _validate_summary(top_item, title, raw_summary)
     except TopicRejected:
@@ -582,6 +588,43 @@ def _sanitize_takeaway(topic: dict[str, Any]) -> dict[str, Any]:
     return topic
 
 
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'()]+", re.IGNORECASE)
+_GITHUB_SLUG_RE = re.compile(
+    r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_TEXT_SLUG_RE = re.compile(
+    r"(?:^|[\s:(])([A-Za-z][A-Za-z0-9_.-]{1,})\s*/\s*([A-Za-z][A-Za-z0-9_.-]{1,})(?=$|[\s:.,!?)\]])"
+)
+
+
+def _normalize_url_for_dedup(url: str) -> str:
+    """Normalize a URL for 14-day deduplication."""
+    cleaned = str(url or "").strip().rstrip("/.,!?:;)").lower()
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    return cleaned
+
+
+def _extract_repo_slug(text: str) -> str:
+    """Extract normalized lowercase 'owner/repo' slug from a GitHub URL or title."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    m = _GITHUB_SLUG_RE.search(raw)
+    if m:
+        owner = m.group(1).lower()
+        repo = m.group(2).removesuffix(".git").lower()
+        return f"{owner}/{repo}"
+    m2 = _TEXT_SLUG_RE.search(raw)
+    if m2:
+        owner = m2.group(1).lower()
+        repo = m2.group(2).removesuffix(".git").lower()
+        if owner not in {"http", "https", "and", "or", "src", "app"}:
+            return f"{owner}/{repo}"
+    return ""
+
+
 def _topic_fingerprint(text: str) -> str:
     """Return a normalized lowercase alphanumeric fingerprint for topic dedup."""
     cleaned = re.sub(r"https?://\S+", "", str(text or "")).lower()
@@ -589,86 +632,203 @@ def _topic_fingerprint(text: str) -> str:
     return " ".join(cleaned.split())[:64]
 
 
+def _collect_dedup_tokens(value: Any, fingerprints: set[str], *, extract_text_fp: bool = True) -> None:
+    """Extract normalized URLs, repo slugs, and headline fingerprints into `fingerprints`."""
+    s = str(value or "").strip()
+    if not s:
+        return
+
+    for url_match in _URL_EXTRACT_RE.findall(s):
+        norm_url = _normalize_url_for_dedup(url_match)
+        if norm_url:
+            fingerprints.add(norm_url)
+        slug = _extract_repo_slug(url_match)
+        if slug:
+            fingerprints.add(f"repo:{slug}")
+
+    if s.startswith(("http://", "https://")):
+        norm_url = _normalize_url_for_dedup(s)
+        if norm_url:
+            fingerprints.add(norm_url)
+        slug = _extract_repo_slug(s)
+        if slug:
+            fingerprints.add(f"repo:{slug}")
+        return
+
+    slug = _extract_repo_slug(s)
+    if slug:
+        fingerprints.add(f"repo:{slug}")
+
+    if extract_text_fp:
+        first_line = s.splitlines()[0]
+        fp = _topic_fingerprint(first_line)
+        if len(fp) >= 12:
+            fingerprints.add(fp)
+
+
+def _resolve_dedup_paths(
+    state_path: Path | None,
+    drafts_dir: Path | None,
+) -> tuple[list[Path], list[Path]]:
+    """Resolve candidate state.json files and drafts directories."""
+    state_paths: list[Path] = []
+    draft_dirs: list[Path] = []
+    if state_path is not None:
+        state_paths.append(state_path)
+    if drafts_dir is not None:
+        draft_dirs.append(drafts_dir)
+
+    if state_path is None or drafts_dir is None:
+        try:
+            from scripts import settings
+            resolved = settings.resolve_paths()
+        except Exception:
+            resolved = {}
+        if state_path is None:
+            for candidate in (resolved.get("state"), ROOT / "state.json"):
+                if candidate and Path(candidate) not in state_paths:
+                    state_paths.append(Path(candidate))
+        if drafts_dir is None:
+            for candidate in (resolved.get("drafts"), ROOT / "drafts"):
+                if candidate and Path(candidate) not in draft_dirs:
+                    draft_dirs.append(Path(candidate))
+
+    return state_paths, draft_dirs
+
+
 def load_recent_topic_fingerprints(
-    days: int = 7,
+    days: int = 14,
     state_path: Path | None = None,
     drafts_dir: Path | None = None,
 ) -> set[str]:
-    """Collect normalized title/text/URL fingerprints from recent posts and drafts."""
+    """Collect normalized title/text/URL/repo-slug fingerprints from recent posts and drafts."""
     import datetime as _dt
 
     fingerprints: set[str] = set()
     cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days)).strftime("%Y-%m-%d")
+    state_paths, draft_dirs = _resolve_dedup_paths(state_path, drafts_dir)
 
-    st_file = state_path or (ROOT / "state.json")
-    if st_file.exists():
+    for st_file in state_paths:
+        if not st_file.exists():
+            continue
         try:
             st = json.loads(st_file.read_text(encoding="utf-8"))
             for post in st.get("posts") or []:
-                pdate = str(post.get("date") or "")[:10]
-                if pdate and pdate < cutoff:
+                pdate = str(
+                    post.get("date")
+                    or post.get("ts")
+                    or post.get("created_at")
+                    or post.get("published_at")
+                    or ""
+                )[:10]
+                if pdate and len(pdate) == 10 and pdate < cutoff:
                     continue
-                for key in ("headline", "title", "text", "url", "repo_url"):
-                    val = str(post.get(key) or "").strip()
-                    if not val:
-                        continue
-                    if val.startswith(("http://", "https://")):
-                        fingerprints.add(val.rstrip("/").lower())
-                    else:
-                        first_line = val.splitlines()[0]
-                        fp = _topic_fingerprint(first_line)
-                        if len(fp) >= 12:
-                            fingerprints.add(fp)
+                for key in ("headline", "title", "text", "url", "repo_url", "source_url", "reply_text"):
+                    _collect_dedup_tokens(post.get(key), fingerprints)
+                platforms = post.get("platforms")
+                if isinstance(platforms, dict):
+                    for pval in platforms.values():
+                        if isinstance(pval, dict):
+                            _collect_dedup_tokens(pval.get("text"), fingerprints)
+                            _collect_dedup_tokens(pval.get("reply_text"), fingerprints, extract_text_fp=False)
+                        elif isinstance(pval, str):
+                            _collect_dedup_tokens(pval, fingerprints)
         except Exception:
             pass
 
-    d_dir = drafts_dir or (ROOT / "drafts")
-    if d_dir.exists():
-        for draft_file in sorted(d_dir.glob("*_live.json"))[-14:]:
-            if draft_file.stem[:10] < cutoff:
+    for d_dir in draft_dirs:
+        if not d_dir.exists():
+            continue
+        for draft_file in sorted(d_dir.glob("*.json"))[-60:]:
+            stem_date = draft_file.stem[:10]
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", stem_date) and stem_date < cutoff:
                 continue
             try:
                 draft = json.loads(draft_file.read_text(encoding="utf-8"))
                 topic = draft.get("topic") or {}
                 for val in (
                     draft.get("headline"),
+                    draft.get("reply_text"),
                     topic.get("headline"),
                     topic.get("repo_url"),
                     topic.get("source_url"),
+                    topic.get("url"),
+                    topic.get("reply_text"),
                 ):
-                    s = str(val or "").strip()
-                    if not s:
+                    _collect_dedup_tokens(val, fingerprints)
+                for slot in draft.get("slots") or []:
+                    if not isinstance(slot, dict) or slot.get("skipped"):
                         continue
-                    if s.startswith(("http://", "https://")):
-                        fingerprints.add(s.rstrip("/").lower())
-                    else:
-                        fp = _topic_fingerprint(s)
-                        if len(fp) >= 12:
-                            fingerprints.add(fp)
+                    _collect_dedup_tokens(slot.get("headline"), fingerprints)
+                    _collect_dedup_tokens(slot.get("text"), fingerprints)
+                    _collect_dedup_tokens(slot.get("reply_text"), fingerprints, extract_text_fp=False)
+                    slot_platforms = slot.get("platforms")
+                    if isinstance(slot_platforms, dict):
+                        for pval in slot_platforms.values():
+                            if isinstance(pval, dict):
+                                _collect_dedup_tokens(pval.get("reply_text"), fingerprints, extract_text_fp=False)
             except Exception:
                 continue
 
     return fingerprints
 
 
+def is_topic_recently_seen(item: dict[str, Any], fingerprints: set[str]) -> bool:
+    """Return True if an item or topic matches any URL, repo slug, or headline in `fingerprints`."""
+    if not item or not fingerprints:
+        return False
+
+    for key in ("repo_url", "url", "source_url", "link"):
+        raw_url = str(item.get(key) or "").strip()
+        if not raw_url:
+            continue
+        url_norm = _normalize_url_for_dedup(raw_url)
+        if url_norm and url_norm in fingerprints:
+            return True
+        slug = _extract_repo_slug(raw_url)
+        if slug and f"repo:{slug}" in fingerprints:
+            return True
+
+    reply_text = str(item.get("reply_text") or "").strip()
+    if reply_text:
+        for url_match in _URL_EXTRACT_RE.findall(reply_text):
+            url_norm = _normalize_url_for_dedup(url_match)
+            if url_norm and url_norm in fingerprints:
+                return True
+            slug = _extract_repo_slug(url_match)
+            if slug and f"repo:{slug}" in fingerprints:
+                return True
+
+    for key in ("headline", "title"):
+        raw_title = str(item.get(key) or "").strip()
+        if not raw_title:
+            continue
+        slug = _extract_repo_slug(raw_title)
+        if slug and f"repo:{slug}" in fingerprints:
+            return True
+        title_fp = _topic_fingerprint(raw_title)
+        if len(title_fp) >= 12 and any(
+            title_fp[:28] in fp or fp[:28] in title_fp
+            for fp in fingerprints
+            if not fp.startswith(("http", "repo:"))
+        ):
+            return True
+
+    return False
+
+
 def filter_unseen_items(
     items: list[dict[str, Any]],
     fingerprints: set[str],
+    allow_fallback: bool = False,
 ) -> list[dict[str, Any]]:
-    """Filter out items matching recently posted topics; fall back if all were seen."""
+    """Filter out items matching topics posted within the dedup window."""
     if not items or not fingerprints:
         return items
-    unseen: list[dict[str, Any]] = []
-    for item in items:
-        title_fp = _topic_fingerprint(str(item.get("title") or ""))
-        url_norm = str(item.get("repo_url") or item.get("url") or "").strip().rstrip("/").lower()
-        if (url_norm and url_norm in fingerprints) or (
-            len(title_fp) >= 12
-            and any(title_fp[:28] in fp or fp[:28] in title_fp for fp in fingerprints if not fp.startswith("http"))
-        ):
-            continue
-        unseen.append(item)
-    return unseen if unseen else items
+    unseen = [item for item in items if not is_topic_recently_seen(item, fingerprints)]
+    if unseen or not allow_fallback:
+        return unseen
+    return items
 
 
 def generate_topic_from_items(

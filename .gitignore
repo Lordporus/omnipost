@@ -4,6 +4,7 @@ state.json
 state.json.bak
 state.json.next
 state.json.lock
+radar_seen.json
 .tick
 
 # generated content
@@ -37,6 +38,7 @@ build/
 # local analysis notes - working documents, not part of the product
 AUDIT_AND_GAP_ANALYSIS.md
 AUDIT_REPORT.md
+GROWTH_AND_CONTENT_OVERHAUL_PLAN.md
 GROWTH_AND_PIPELINE_FIX_PLAN.md
 OMNIPOST_SYSTEM_OVERHAUL_BRAINSTORMING.md
 PHASE_3_READY.md
@@ -55,3 +57,4 @@ PHASE_3_READY.md
 .DS_Store
 Thumbs.db
 desktop.ini
+Microsoft/

@@ -15,14 +15,65 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+ROOT = _DEFAULT_ROOT
 DEFAULT_TIMEOUT = 10.0
 USER_AGENT = "OmniPost-Notifier/1.0"
 
+try:
+    if __package__:
+        from . import settings
+    else:
+        try:
+            from scripts import settings
+        except ImportError:
+            import settings
+except Exception:
+    settings = None  # type: ignore[assignment]
+
+
+def _resolve_path(key: str, filename: str) -> Path:
+    """Resolve .env or config.json path, honoring monkeypatched ROOT and settings.resolve_paths()."""
+    if ROOT != _DEFAULT_ROOT:
+        return ROOT / filename
+    if settings is not None:
+        try:
+            resolved = settings.resolve_paths().get(key)
+            if resolved is not None:
+                return Path(resolved)
+        except Exception:
+            pass
+    return ROOT / filename
+
+
+def _load_config() -> dict[str, Any]:
+    """Load config.json from the resolved path, returning {} if missing or invalid."""
+    config_path = _resolve_path("config", "config.json")
+    if config_path.exists() and config_path.is_file():
+        try:
+            data = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _is_telegram_enabled() -> bool:
+    """Return True when notifications.telegram.enabled is true in config.json."""
+    cfg = _load_config()
+    notif = cfg.get("notifications")
+    if not isinstance(notif, dict):
+        return False
+    tg = notif.get("telegram")
+    if not isinstance(tg, dict):
+        return False
+    return tg.get("enabled") is True
+
 
 def _read_env_fallback() -> dict[str, str]:
-    """Parse key=value pairs from .env if present in root."""
-    env_path = ROOT / ".env"
+    """Parse key=value pairs from .env if present in resolved path or root."""
+    env_path = _resolve_path("env", ".env")
     if not env_path.exists() or not env_path.is_file():
         return {}
     res: dict[str, str] = {}
@@ -83,21 +134,19 @@ def _load_webhook_proxy() -> str:
         if val and val.strip():
             return val.strip()
 
-    config_path = ROOT / "config.json"
-    if config_path.exists() and config_path.is_file():
-        try:
-            cfg = json.loads(config_path.read_text(encoding="utf-8"))
-            notif = cfg.get("notifications", {})
-            proxy = (
-                notif.get("proxy")
-                or notif.get("webhook_proxy")
-                or cfg.get("webhook_proxy")
-                or cfg.get("proxy")
-            )
-            if isinstance(proxy, str) and proxy.strip():
-                return proxy.strip()
-        except Exception:
-            pass
+    cfg = _load_config()
+    if cfg:
+        notif = cfg.get("notifications", {})
+        if not isinstance(notif, dict):
+            notif = {}
+        proxy = (
+            notif.get("proxy")
+            or notif.get("webhook_proxy")
+            or cfg.get("webhook_proxy")
+            or cfg.get("proxy")
+        )
+        if isinstance(proxy, str) and proxy.strip():
+            return proxy.strip()
 
     return ""
 
@@ -232,6 +281,13 @@ def dispatch_webhook(
     creds = _load_webhook_credentials()
     tg_config = creds.get("telegram")
     dc_config = creds.get("discord")
+
+    if not tg_config and _is_telegram_enabled():
+        print(
+            "[NOTIFY] Warning: notifications.telegram.enabled is true in config.json, "
+            "but TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.",
+            file=sys.stderr,
+        )
 
     if not tg_config and not dc_config:
         return False

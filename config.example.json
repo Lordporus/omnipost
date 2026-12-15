@@ -43,17 +43,25 @@
   "timezone": "local",
   "_timezone_hint": "e.g. 'Asia/Kolkata', 'America/New_York', or 'local' for the machine's timezone",
 
-  "slots": ["13:00", "17:00", "21:30"],
+  "slots": ["13:00", "21:30"],
   "jitter_minutes": 30,
   "min_gap_hours": 3,
   "pillar_rotation": {
-    "13:00": "github_repo",
-    "17:00": ["roi_case_study", "prod_fix"],
-    "21:30": "workflow_diagram"
+    "13:00": ["github_repo", "prod_fix"],
+    "21:30": ["workflow_diagram", "roi_case_study"]
+  },
+
+  "weekly_poll": {
+    "enabled": true,
+    "platform": "linkedin",
+    "day_of_week": "Wednesday",
+    "slot": "17:00",
+    "duration_days": 7,
+    "send_to_telegram": true
   },
 
   "ai_update_enabled": true,
-  "ai_update_slot": "17:00",
+  "ai_update_slot": "21:30",
   "ai_update_header": "Daily AI updates | Day {day}",
 
   "research_hour": 11,
