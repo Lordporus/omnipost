@@ -348,9 +348,8 @@ def test_voice_profile_prompt_integration():
 
 
 def test_system_prompt_does_not_mandate_an_engagement_question():
-    """Threads copy must not be pushed at the phrases the validator bans."""
+    """System prompt uses specific technical/choice questions rather than generic engagement bait."""
     prompt = build_system_prompt()
-    assert "Do not end with a question." in prompt
     assert "engagement question" not in prompt.lower()
     assert "discussion" not in prompt.lower()
 
@@ -375,7 +374,6 @@ def test_system_prompt_encodes_tension_entity_axiom_template():
     assert "technical tension or paradox" in prompt
     assert "real, named entity" in prompt
     assert "definitive engineering axiom" in prompt
-    assert "Do not end with a question." in prompt
 
 
 def test_system_prompt_keeps_every_output_key():

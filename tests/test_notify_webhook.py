@@ -11,13 +11,17 @@ import pytest
 from scripts.notify_webhook import (
     DEFAULT_TIMEOUT,
     _load_webhook_proxy,
+    _read_env_fallback,
     dispatch_webhook,
     send_session_expired_alert,
 )
 
 
 @pytest.fixture(autouse=True)
-def isolate_env_fallback():
+def isolate_env_fallback(request):
+    if "no_env_isolation" in request.node.name:
+        yield
+        return
     with patch("scripts.notify_webhook._read_env_fallback", return_value={}):
         yield
 
@@ -389,6 +393,125 @@ def test_telegram_retries_once_after_a_read_timeout():
 
             assert dispatch_webhook("publish_failed", "t", "m") is True
             assert mock_urlopen.call_count == 2
+
+
+def test_env_and_config_resolved_via_settings_no_env_isolation(tmp_path):
+    """Resolves .env and config.json via settings.resolve_paths() when ROOT/.env does not exist."""
+    import scripts.notify_webhook as nw
+
+    profile_dir = tmp_path / "omnipost_home"
+    profile_dir.mkdir()
+    env_file = profile_dir / ".env"
+    env_file.write_text(
+        "TELEGRAM_BOT_TOKEN=settings_token_123\nTELEGRAM_CHAT_ID=555666777\n",
+        encoding="utf-8",
+    )
+    config_file = profile_dir / "config.json"
+    config_file.write_text(
+        json.dumps({"notifications": {"proxy": "http://settings.proxy:8888"}}),
+        encoding="utf-8",
+    )
+
+    fake_paths = {
+        "root": profile_dir,
+        "env": env_file,
+        "config": config_file,
+    }
+
+    with patch.dict(os.environ, {}, clear=True):
+        with patch.object(nw, "_DEFAULT_ROOT", tmp_path / "missing_root"):
+            with patch.object(nw, "ROOT", tmp_path / "missing_root"):
+                with patch.object(nw.settings, "resolve_paths", return_value=fake_paths):
+                    env_vals = _read_env_fallback()
+                    assert env_vals["TELEGRAM_BOT_TOKEN"] == "settings_token_123"
+                    assert env_vals["TELEGRAM_CHAT_ID"] == "555666777"
+                    assert _load_webhook_proxy() == "http://settings.proxy:8888"
+
+                    with patch("urllib.request.build_opener") as mock_build_opener:
+                        mock_opener = MagicMock()
+                        mock_resp = MagicMock()
+                        mock_resp.read.return_value = json.dumps({"ok": True}).encode("utf-8")
+                        mock_opener.open.return_value.__enter__.return_value = mock_resp
+                        mock_build_opener.return_value = mock_opener
+
+                        ok = dispatch_webhook("info", "Settings Path Test", "Resolved via settings")
+                        assert ok is True
+                        assert mock_build_opener.call_count == 1
+                        req = mock_opener.open.call_args[0][0]
+                        assert "botsettings_token_123/sendMessage" in req.full_url
+
+
+def test_env_and_config_fallback_to_root_when_settings_unavailable_no_env_isolation(tmp_path):
+    """Falls back to ROOT when settings is unavailable."""
+    import scripts.notify_webhook as nw
+
+    (tmp_path / ".env").write_text("TELEGRAM_BOT_TOKEN=root_tok\nTELEGRAM_CHAT_ID=111\n", encoding="utf-8")
+    (tmp_path / "config.json").write_text(
+        json.dumps({"notifications": {"proxy": "http://root.proxy:9090"}}),
+        encoding="utf-8",
+    )
+
+    with patch.dict(os.environ, {}, clear=True):
+        with patch.object(nw, "_DEFAULT_ROOT", tmp_path):
+            with patch.object(nw, "ROOT", tmp_path):
+                with patch.object(nw, "settings", None):
+                    env_vals = _read_env_fallback()
+                    assert env_vals["TELEGRAM_BOT_TOKEN"] == "root_tok"
+                    assert _load_webhook_proxy() == "http://root.proxy:9090"
+
+
+def test_dispatch_webhook_warns_when_telegram_enabled_but_credentials_missing(tmp_path, capsys):
+    """Logs a warning to stderr when notifications.telegram.enabled is true but credentials are missing."""
+    import scripts.notify_webhook as nw
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        json.dumps({"notifications": {"telegram": {"enabled": True}}}),
+        encoding="utf-8",
+    )
+    fake_paths = {
+        "root": tmp_path,
+        "env": tmp_path / ".env",
+        "config": config_file,
+    }
+
+    with patch.dict(os.environ, {}, clear=True):
+        with patch.object(nw, "_DEFAULT_ROOT", tmp_path / "missing_root"):
+            with patch.object(nw, "ROOT", tmp_path / "missing_root"):
+                with patch.object(nw.settings, "resolve_paths", return_value=fake_paths):
+                    ok = dispatch_webhook("error", "Alert", "Something happened")
+                    assert ok is False
+
+    captured = capsys.readouterr()
+    assert "telegram" in captured.err.lower()
+    assert "missing" in captured.err.lower() or "credential" in captured.err.lower() or "token" in captured.err.lower()
+
+
+def test_dispatch_webhook_no_warning_when_telegram_disabled(tmp_path, capsys):
+    """Does not log a missing-credentials warning when notifications.telegram.enabled is false."""
+    import scripts.notify_webhook as nw
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        json.dumps({"notifications": {"telegram": {"enabled": False}}}),
+        encoding="utf-8",
+    )
+    fake_paths = {
+        "root": tmp_path,
+        "env": tmp_path / ".env",
+        "config": config_file,
+    }
+
+    with patch.dict(os.environ, {}, clear=True):
+        with patch.object(nw, "_DEFAULT_ROOT", tmp_path / "missing_root"):
+            with patch.object(nw, "ROOT", tmp_path / "missing_root"):
+                with patch.object(nw.settings, "resolve_paths", return_value=fake_paths):
+                    ok = dispatch_webhook("error", "Alert", "Something happened")
+                    assert ok is False
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+
 
 
 

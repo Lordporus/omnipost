@@ -192,6 +192,42 @@ def load_voice_samples(path: Path | None = None) -> str:
     return ""
 
 
+_SCRAPE_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
+_GITHUB_UI_RE = re.compile(
+    r"\b(?:Star|Fork|Watch)\s+[A-Za-z0-9_.-]+\s*/\s*[A-Za-z0-9_.-]+(?:\s+[\d.,kKmM]+)?\b"
+    r"|\b(?:Skip to content|Navigation Menu|Toggle navigation|Notifications\s+Fork\s+Star)\b"
+    r"|\bCode\s+Issues\s+Pull requests(?:\s+Actions)?(?:\s+Projects)?(?:\s+Security)?(?:\s+Insights)?\b",
+    re.IGNORECASE,
+)
+_README_BADGE_RE = re.compile(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)|!\[[^\]]*\]\([^)]*\)")
+_README_HEADER_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def sanitize_scrape_boilerplate(text: str) -> str:
+    """Strip GitHub scrape artifacts, raw README headers, badges, and emoji clutter."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _README_BADGE_RE.sub(" ", raw)
+    cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    cleaned = _GITHUB_UI_RE.sub(" ", cleaned)
+    cleaned = _README_HEADER_RE.sub("", cleaned)
+    cleaned = _SCRAPE_EMOJI_RE.sub("", cleaned)
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip(" \t:-") for line in cleaned.splitlines()]
+    out_lines: list[str] = []
+    blank_run = 0
+    for line in lines:
+        if not line:
+            blank_run += 1
+            if blank_run <= 1 and out_lines:
+                out_lines.append("")
+        else:
+            blank_run = 0
+            out_lines.append(line)
+    return "\n".join(out_lines).strip()
+
+
 def strip_markdown_fences(text: str) -> str:
     """Removes markdown code fences (```json ... ``` or ``` ... ```) from LLM output."""
     t = text.strip()
@@ -226,19 +262,19 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
     # Check if this is a platform-native payload or traditional payload
     has_platform_keys = any(k in data for k in ("x", "bluesky", "threads", "linkedin"))
 
-    headline = str(data.get("headline", "")).strip()
-    body = str(data.get("body", "")).strip()
+    headline = sanitize_scrape_boilerplate(str(data.get("headline", "")))
+    body = sanitize_scrape_boilerplate(str(data.get("body", "")))
     category = str(data.get("category", "AI ARCHITECTURE")).strip()
-    takeaway = str(data.get("takeaway", "")).strip()
+    takeaway = sanitize_scrape_boilerplate(str(data.get("takeaway", "")))
 
     raw_points = data.get("points")
     if not isinstance(raw_points, list):
         if isinstance(raw_points, str):
-            points = [p.strip() for p in raw_points.split("\n") if p.strip()]
+            points = [sanitize_scrape_boilerplate(p) for p in raw_points.split("\n") if sanitize_scrape_boilerplate(p)]
         else:
             points = []
     else:
-        points = [str(p).strip() for p in raw_points if str(p).strip()]
+        points = [sanitize_scrape_boilerplate(str(p)) for p in raw_points if sanitize_scrape_boilerplate(str(p))]
 
     # If traditional required keys are missing, but platform keys are present, backfill
     if has_platform_keys:
@@ -278,9 +314,10 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
     )
 
     pillar = str(data.get("pillar") or "").strip().lower() or None
-    raw_x = str(data.get("x") or "").strip()
-    raw_li = str(data.get("linkedin") or "").strip()
-    raw_th = str(data.get("threads") or "").strip()
+    raw_x = sanitize_scrape_boilerplate(str(data.get("x") or ""))
+    raw_li = sanitize_scrape_boilerplate(str(data.get("linkedin") or ""))
+    raw_th = sanitize_scrape_boilerplate(str(data.get("threads") or ""))
+    raw_bsky = sanitize_scrape_boilerplate(str(data.get("bluesky") or ""))
 
     reply_text = extract_reply_text(data, raw_texts=[raw_x, raw_li, raw_th])
 
@@ -296,13 +333,19 @@ def parse_llm_json(raw_text: str) -> dict[str, Any]:
             # the pipeline's CopyValidationError requeue path can decide.
             return ""
 
-    text_x = safe_format(strip_external_urls(raw_x), lambda: format_x(headline, points, pillar=pillar))
-    text_bsky = safe_format(data.get("bluesky"), lambda: format_bluesky(headline, points))
-    text_li = safe_format(
-        strip_external_urls(raw_li),
-        lambda: format_linkedin(headline, body, points, takeaway),
+    text_x = strip_external_urls(
+        safe_format(strip_external_urls(raw_x), lambda: format_x(headline, points, pillar=pillar))
     )
-    text_th = safe_format(raw_th, lambda: format_threads(headline, takeaway, pillar=pillar))
+    text_bsky = safe_format(raw_bsky, lambda: format_bluesky(headline, points))
+    text_li = strip_external_urls(
+        safe_format(
+            strip_external_urls(raw_li),
+            lambda: format_linkedin(headline, body, points, takeaway),
+        )
+    )
+    text_th = strip_external_urls(
+        safe_format(strip_external_urls(raw_th), lambda: format_threads(headline, takeaway, pillar=pillar))
+    )
 
     res: dict[str, Any] = {
         "headline": headline,
@@ -388,10 +431,10 @@ def build_system_prompt(
         "Your mission is to transform raw intelligence items (Hacker News, RSS, GitHub, Reddit) into culturally native, high-impact posts for 4 distinct social networks in one pass.",
         "",
         "Content Archetypes (Rotate and apply the best fit):",
-        "1. The Contrarian Reality Check (30%): Myth-bust AI hype, call out leaky abstractions, explain why multi-agent swarms fail in production.",
-        "2. The Production War Story / Autopsy (30%): Ground-level engineering breakdown (e.g. latency, token bills, local vs cloud tradeoffs).",
-        "3. The Tactical Stack Breakdown (20%): Minimalist, zero-BS architecture frameworks and comparisons.",
-        "4. Build-in-Public & Real-World Automation (20%): Concrete lessons from shipping AI voice calling agents, automation bots, multi-tenant RAG/backends, or local browser pipelines.",
+        "1. Field Insight / Prod Receipt ('Day X' or 'Insight #N', 30%): Real lessons from building Voice AI & calling agents, n8n/Twilio workflows, multi-agent systems, or OmniPost itself (latency ms, retry lift, error rates, cost/call).",
+        "2. Contrarian Builder Take (30%): Myth-bust AI hype, call out leaky abstractions, explain why multi-agent swarms fail in production in 2-4 punchy lines.",
+        "3. Tool / Repo Teardown (De-Boilerplated, 20%): Never say 'Star owner/repo'. Frame as what problem it solves + 1 concrete limitation/tradeoff + where it fits in prod.",
+        "4. Architecture Breakdown / War Story (20%): Minimalist stack comparisons and production debugging autopsies (local vs cloud, n8n/Twilio retries, token bills).",
         "",
         "Output Format Requirements:",
         "You MUST return ONLY a valid, parseable JSON object without markdown fences, commentary, or extra text.",
@@ -415,7 +458,8 @@ def build_system_prompt(
         "    \"slides\": list of 4 objects [{\"header\": string, \"body\": string}]",
         "",
         "Editorial rules (apply to every platform):",
-        "- PRACTITIONER VOICE & FIRST-PERSON BUILDER FRAMING: Prefer first-person builder framing focused on concrete observations, production tradeoffs, and lessons learned ('I've been watching...', 'Reading through...', 'In production, the tradeoff I keep seeing...') over third-person news-anchor summaries ('Company X announced...', 'A new report shows...', 'Researchers released...'). For personal_wins items, write in direct first-person ('I built...', 'I fixed...', 'I replaced...'). For third-party news, launches, or repos, keep factual grounding strictly intact: never fabricate personal benchmarks, installs, or actions not stated in <source_data>. Also ban 3rd-person textbook/essay openers (e.g. 'Static image generators hand you...', 'Models often possess...', 'Independent evaluations show...').",
+        "- BUILD-IN-PUBLIC & NO-PRESS-RELEASE RULE: Use 'Day X' / 'Insight #N' build-in-public and contrarian builder framing (Voice AI, n8n/Twilio, multi-agent systems, OmniPost lessons). Strictly BAN third-person press-release summaries ('Company X announced...', 'X built Y to solve Z', 'A new report shows...', 'Researchers released...'). Every generated post MUST include at least one of: a concrete tradeoff/limitation, a measurable number, or a first-person builder angle.",
+        "- FACTUAL GROUNDING: For third-party launches or repos, never fabricate personal benchmarks or installs not stated in <source_data>. Also ban 3rd-person textbook openers ('Static image generators hand you...', 'Models often possess...', 'Independent evaluations show...').",
         "- STRICT BAN: Never write like an academic paper abstract or cite paper IDs (e.g. 'Paper 2611.xxx proves...', 'Recent findings in agentic training...', 'policy lacks interface competence', '#ArXiv'). Translate every insight into plain, punchy builder English with concrete receipts.",
         "- Write as one practitioner talking to another, not as a brand, PR, or news aggregator.",
         "- STRICT BAN: Never put external http:// or https:// URLs in the main post text on X or LinkedIn. Put any repo_url or source URL in \"reply_text\" instead.",
@@ -429,18 +473,18 @@ def build_system_prompt(
         "- No hashtags on X or Threads. On LinkedIn, place 3 entity-specific hashtags at the very bottom. On Bluesky, include 2 practical tags like #BuildInPublic #OpenSource at the bottom.",
         "- No emoji.",
         "- At most one em-dash, plus one more per 150 characters.",
-        "- On LinkedIn and Bluesky: Do not end with a question. Do not ask for likes, replies, follows, saves, or shares.",
+        "- Do not ask for likes, replies, follows, saves, or shares (no generic engagement bait like 'thoughts?' or 'agree?').",
         "- No abstract three-item lists (X, Y, and Z) where all three are buzzwords.",
         "- Do not reuse the same rhetorical skeleton across posts.",
-        "- Never echo raw feed or paper metadata (e.g. 'arXiv:', 'Announce Type:', 'Abstract:', 'Article URL:').",
+        "- Never echo raw feed, GitHub scrape, or paper metadata (e.g. 'Star owner / repo', 'Fork owner / repo', raw README '#' headers, 'arXiv:', 'Announce Type:', 'Abstract:', 'Article URL:').",
         "- Never duplicate the body sentence inside the bullet points or takeaway.",
         "- Never end with a dangling conjunction (e.g. 'and...', 'with...').",
         "",
         "Per-platform shape (the range is enforced by the publisher; text outside it is rejected):",
-        f"- \"x\": string — X post ({LIMITS['x']['min']}-{LIMITS['x']['max']} characters). 2-3 short beats separated by a blank line (\\n\\n). Zero hashtags. Zero bullets. Zero external URLs. End with one specific, open-ended technical reply question for practitioners (never generic bait like 'thoughts?' or 'agree?').",
-        f"- \"bluesky\": string — Bluesky post ({LIMITS['bluesky']['min']}-{LIMITS['bluesky']['max']} characters), aim for 200-295 characters. Practical #BuildInPublic / #OpenSource builder update in 2-3 beats separated by a blank line. Zero bullets.",
-        f"- \"threads\": string — Meta Threads post ({LIMITS['threads']['min']}-{LIMITS['threads']['max']} characters). Conversational first-person builder observation with blank line pacing. Zero bullets. End with one specific, open-ended technical reply question for builders (never generic bait).",
-        f"- \"linkedin\": string — LinkedIn post ({TARGETS['linkedin'][0]}-{TARGETS['linkedin'][1]} characters), or 700-1,200 characters for concise story/teardown copy. Receipts-first story/teardown copy with concrete numbers and real stack details. Generous whitespace between beats (\\n\\n). Zero bullets. Zero external URLs. Include a swipe CTA when a carousel is attached. End with 3 targeted hashtags.",
+        f"- \"x\": string — Sharp contrarian or metric take (target 180-260 chars, ({LIMITS['x']['min']}-{LIMITS['x']['max']} characters)). Contrarian hook or concrete metric first. 2-3 short beats separated by a blank line (\\n\\n). Zero hashtags. Zero bullets. Zero external URLs (put any URL in \"reply_text\").",
+        f"- \"bluesky\": string — Crisp 1-3 sentence engineering observation or benchmark surprise ({LIMITS['bluesky']['min']}-{LIMITS['bluesky']['max']} characters). Aim for 190-285. Practical #BuildInPublic / #OpenSource builder take. Zero bullets.",
+        f"- \"threads\": string — Blunt 2-4 conversational lines ({LIMITS['threads']['min']}-{LIMITS['threads']['max']} characters). Use 'Day X' / 'Insight #N' or a blunt contrarian take with zero corporate polish. Zero links. Zero hashtags. Zero bullets. End with a simple, specific technical or polarizing question.",
+        f"- \"linkedin\": string — First-person hook + 4-6 short scannable lines separated by blank lines (\\n\\n) + concrete choice question (1300-1800 characters). Zero bullets. Zero external URLs (put any URL in \"reply_text\" / first comment only). Include a swipe CTA when a carousel is attached. End with 3 targeted hashtags.",
     ]
 
     if pillar in _PILLAR_BRIEF:
@@ -500,10 +544,10 @@ def build_user_prompt(items: list[dict[str, Any]], kind: str = "tech_insight") -
 
         lines.extend([
             f"Item {idx}:",
-            f"  Title: {title}",
+            f"  Title: {sanitize_scrape_boilerplate(str(title))}",
             f"  Source: {source} (Score: {score})",
             f"  URL: {url}",
-            f"  Summary: {summary}",
+            f"  Summary: {sanitize_scrape_boilerplate(str(summary))}",
             "",
         ])
 

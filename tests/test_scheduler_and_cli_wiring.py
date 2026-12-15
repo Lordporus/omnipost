@@ -18,7 +18,7 @@ if str(ROOT / "scripts") not in sys.path:
 from omnipost.cli import _cmd_post, _resolve_slot_pillars, _select_pillar_candidates, build_parser
 
 
-EXPECTED_SLOTS = ["13:00", "17:00", "21:30"]
+EXPECTED_SLOTS = ["13:00", "21:30"]
 EXPECTED_SUBREDDITS = [
     "n8n",
     "selfhosted",
@@ -43,9 +43,8 @@ EXPECTED_MEDIA = {
     "infocard_platforms": ["x", "threads", "bluesky"],
 }
 EXPECTED_PILLAR_ROTATION = {
-    "13:00": "github_repo",
-    "17:00": ["roi_case_study", "prod_fix"],
-    "21:30": "workflow_diagram",
+    "13:00": ["github_repo", "prod_fix"],
+    "21:30": ["workflow_diagram", "roi_case_study"],
 }
 
 
@@ -91,9 +90,9 @@ def test_setup_scheduler_ps1_silent_pythonw_and_no_wake() -> None:
 
 def test_pillar_resolution_and_candidate_fallback() -> None:
     cfg = {"pillar_rotation": EXPECTED_PILLAR_ROTATION}
-    assert _resolve_slot_pillars(cfg, "13:00") == ["github_repo"]
-    assert _resolve_slot_pillars(cfg, "17:00") == ["roi_case_study", "prod_fix"]
-    assert _resolve_slot_pillars(cfg, "21:30") == ["workflow_diagram"]
+    assert _resolve_slot_pillars(cfg, "13:00") == ["github_repo", "prod_fix"]
+    assert _resolve_slot_pillars(cfg, "17:00") == []
+    assert _resolve_slot_pillars(cfg, "21:30") == ["workflow_diagram", "roi_case_study"]
     assert _resolve_slot_pillars(cfg, None) == []
 
     items = [

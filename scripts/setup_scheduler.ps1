@@ -27,13 +27,21 @@ $TaskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopI
 $TaskSettings.WakeToRun = $false
 $TaskSettings.StartWhenAvailable = $false
 
-# 1. Daily Pipeline Task (Runs daily at 11:00 AM)
+# Clean up legacy 17:00 daily slot if present
+Unregister-ScheduledTask -TaskName "OmniPost-Slot-1700" -Confirm:$false -ErrorAction SilentlyContinue
+
+# 1. Daily Morning Radar -> Telegram (Runs daily at 09:30 AM)
+$RadarAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument "-m omnipost.cli radar --per-platform 5 --limit 20 --max-age-days 3 --telegram" -WorkingDirectory $WorkDir
+$RadarTrigger = New-ScheduledTaskTrigger -Daily -At "09:30"
+Register-ScheduledTask -TaskName "OmniPost-DailyRadar" -Action $RadarAction -Trigger $RadarTrigger -Settings $TaskSettings -Description "Scans X, LinkedIn, Threads, and Bluesky for AI/automation leads and reply opportunities and sends a morning digest to Telegram" -Force
+
+# 2. Daily Pipeline Task (Runs daily at 11:00 AM)
 $DailyAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument "-m scripts.pipeline" -WorkingDirectory $WorkDir
 $DailyTrigger = New-ScheduledTaskTrigger -Daily -At "11:00"
 Register-ScheduledTask -TaskName "OmniPost-DailyPipeline" -Action $DailyAction -Trigger $DailyTrigger -Settings $TaskSettings -Description "Silently harvests and prepares daily multi-platform content for OmniPost" -Force
 
-# 2. Three Daily Publishing Slots (13:00, 17:00, 21:30)
-$Slots = @("13:00", "17:00", "21:30")
+# 3. Two Higher-Craft Daily Publishing Slots (13:00, 21:30)
+$Slots = @("13:00", "21:30")
 foreach ($Slot in $Slots) {
     $SlotTag = $Slot.Replace(":", "")
     $TaskName = "OmniPost-Slot-$SlotTag"
@@ -42,9 +50,16 @@ foreach ($Slot in $Slots) {
     Register-ScheduledTask -TaskName $TaskName -Action $SlotAction -Trigger $SlotTrigger -Settings $TaskSettings -Description "Silently executes OmniPost $Slot slot across X, Bluesky, LinkedIn, and Threads" -Force
 }
 
+# 4. Weekly LinkedIn Poll Draft (Wednesdays at 17:00)
+$PollAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument "-m omnipost.cli poll --telegram" -WorkingDirectory $WorkDir
+$PollTrigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Wednesday -At "17:00"
+Register-ScheduledTask -TaskName "OmniPost-WeeklyPoll" -Action $PollAction -Trigger $PollTrigger -Settings $TaskSettings -Description "Generates the weekly 4-option LinkedIn Poll draft and sends it to Telegram for review" -Force
+
 Write-Host "Silent scheduled tasks registered successfully!" -ForegroundColor Green
-Write-Host "1. OmniPost-DailyPipeline (Daily at 11:00)"
+Write-Host "1. OmniPost-DailyRadar (Daily at 09:30)"
+Write-Host "2. OmniPost-DailyPipeline (Daily at 11:00)"
 foreach ($Slot in $Slots) {
     $SlotTag = $Slot.Replace(":", "")
-    Write-Host "2. OmniPost-Slot-$SlotTag (Daily at $Slot)"
+    Write-Host "3. OmniPost-Slot-$SlotTag (Daily at $Slot)"
 }
+Write-Host "4. OmniPost-WeeklyPoll (Wednesdays at 17:00)"

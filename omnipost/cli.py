@@ -230,6 +230,19 @@ def _cmd_post(args: argparse.Namespace) -> int:
                     pass
             if count_for(plat, raw) >= LIMITS[plat]["min"]:
                 return raw
+            # If platform-native copy is slightly under min, enrich with takeaway
+            # (or keep complete native copy) before falling back to body clipping.
+            if takeaway and takeaway.lower() not in raw.lower():
+                enriched = f"{raw}\n\n{takeaway}".strip()
+                if LIMITS[plat]["min"] <= count_for(plat, enriched) <= LIMITS[plat]["max"]:
+                    return enriched
+                if count_for(plat, enriched) > LIMITS[plat]["max"]:
+                    try:
+                        return fit(plat, enriched)
+                    except Exception:
+                        pass
+            if count_for(plat, raw) >= 100:
+                return raw
         try:
             return str(fallback_fn()).strip()
         except Exception:
@@ -490,12 +503,17 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             ps_cmd = (
                 f"$S = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; "
                 f"$S.WakeToRun = $false; $S.StartWhenAvailable = $false; "
+                f"Unregister-ScheduledTask -TaskName 'OmniPost-Slot-1700' -Confirm:$false -ErrorAction SilentlyContinue; "
+                f"$RA = New-ScheduledTaskAction -Execute '{exec_exe}' -Argument '-m omnipost.cli radar --per-platform 5 --limit 20 --max-age-days 3 --telegram' -WorkingDirectory '{work_dir}'; "
+                f"Register-ScheduledTask -TaskName 'OmniPost-DailyRadar' -Action $RA -Trigger (New-ScheduledTaskTrigger -Daily -At '09:30') -Settings $S -Force | Out-Null; "
                 f"$DA = New-ScheduledTaskAction -Execute '{exec_exe}' -Argument '-m scripts.pipeline' -WorkingDirectory '{work_dir}'; "
                 f"Register-ScheduledTask -TaskName 'OmniPost-DailyPipeline' -Action $DA -Trigger (New-ScheduledTaskTrigger -Daily -At '11:00') -Settings $S -Force | Out-Null; "
-                f"foreach ($Slot in @('13:00','17:00','21:30')) {{ "
+                f"foreach ($Slot in @('13:00','21:30')) {{ "
                 f"$Tag = $Slot.Replace(':',''); "
                 f"$SA = New-ScheduledTaskAction -Execute '{exec_exe}' -Argument \"-m omnipost.cli post --slot $Slot\" -WorkingDirectory '{work_dir}'; "
                 f"Register-ScheduledTask -TaskName \"OmniPost-Slot-$Tag\" -Action $SA -Trigger (New-ScheduledTaskTrigger -Daily -At $Slot) -Settings $S -Force | Out-Null }}; "
+                f"$PA = New-ScheduledTaskAction -Execute '{exec_exe}' -Argument '-m omnipost.cli poll --telegram' -WorkingDirectory '{work_dir}'; "
+                f"Register-ScheduledTask -TaskName 'OmniPost-WeeklyPoll' -Action $PA -Trigger (New-ScheduledTaskTrigger -Weekly -DaysOfWeek Wednesday -At '17:00') -Settings $S -Force | Out-Null; "
                 f"Write-Host 'Silent scheduled tasks registered successfully!'"
             )
             res = subprocess.run(
@@ -614,9 +632,167 @@ def _cmd_analytics(args: argparse.Namespace) -> int:
 
 
 def _cmd_radar(args: argparse.Namespace) -> int:
-    """Scan X/Threads feeds via CDP for high-velocity AI/automation posts to reply/quote."""
+    """Scan X, LinkedIn, Threads, and Bluesky for high-signal AI/automation leads and reply opportunities."""
+    import inspect
     from scripts import profile_audit
-    return profile_audit.run_radar(limit=getattr(args, "limit", 5))
+
+    raw_platforms = getattr(args, "platforms", None)
+    platforms = (
+        [p.strip().lower() for p in str(raw_platforms).split(",") if p.strip()] or None
+        if raw_platforms
+        else None
+    )
+    use_llm = not bool(getattr(args, "no_llm", False))
+
+    per_platform = getattr(args, "per_platform", 5)
+    max_age_days = getattr(args, "max_age_days", 3.0)
+    min_score = getattr(args, "min_score", 35.0)
+
+    kwargs: dict[str, Any] = {
+        "limit": getattr(args, "limit", 20),
+        "telegram": bool(getattr(args, "telegram", False)),
+    }
+    try:
+        params = inspect.signature(profile_audit.run_radar).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = True
+
+    if platforms is not None and ("platforms" in params or accepts_var_kw):
+        kwargs["platforms"] = platforms
+    if not use_llm and ("use_llm" in params or accepts_var_kw):
+        kwargs["use_llm"] = False
+    if "per_platform" in params or accepts_var_kw:
+        kwargs["per_platform"] = int(5 if per_platform is None else per_platform)
+    if "max_age_days" in params or accepts_var_kw:
+        kwargs["max_age_days"] = float(3.0 if max_age_days is None else max_age_days)
+    if "min_score" in params or accepts_var_kw:
+        kwargs["min_score"] = float(35.0 if min_score is None else min_score)
+
+    return profile_audit.run_radar(**kwargs)
+
+
+def _build_weekly_linkedin_poll(topic: str | None = None, duration_days: int = 7) -> dict[str, Any]:
+    """Generate a 4-option LinkedIn Poll draft tailored to Applied AI / Voice AI / Automation."""
+    focus = (topic or "").strip() or "AI voice agents & n8n production workflows"
+    week_num = datetime.date.today().isocalendar().week
+    presets = [
+        {
+            "framing": (
+                "Most teams over-index on prompt cleverness before fixing their state & retry layer.\n"
+                "Where are your AI agent workflows actually breaking in production?"
+            ),
+            "question": "Biggest bottleneck in your AI agent workflows right now?",
+            "options": [
+                "Tool / API reliability",
+                "Latency & voice handoff",
+                "Eval & silent failures",
+                "Client trust / ROI proof",
+            ],
+        },
+        {
+            "framing": (
+                "Voice AI demos look effortless in 60-second clips, then hit real phone lines and noisy audio.\n"
+                "What actually earns the first production automation win for clients?"
+            ),
+            "question": "Which automation earns client trust fastest?",
+            "options": [
+                "Lead qualification calls",
+                "CRM & n8n back-office",
+                "Support triage & routing",
+                "Internal ops reporting",
+            ],
+        },
+        {
+            "framing": (
+                "Multi-agent setups sound great on paper until shared rate limits and retries collide.\n"
+                "How are you running agent orchestration in prod today?"
+            ),
+            "question": "Your go-to orchestration pattern in production?",
+            "options": [
+                "Single agent + strict tools",
+                "Deterministic n8n state flow",
+                "Supervisor + worker swarm",
+                "Still prototyping locally",
+            ],
+        },
+    ]
+    selected = dict(presets[week_num % len(presets)])
+    if topic and topic.strip():
+        selected["framing"] = (
+            f"Zooming in on {focus}:\n"
+            "Teams hit very different failure modes depending on where they are in rollout."
+        )
+        selected["question"] = f"Biggest hurdle with {focus[:80]}?"[:140]
+    selected["duration_days"] = duration_days
+    selected["cta"] = "Drop your stack or edge case in the comments — curious what's holding up in prod."
+    selected["options"] = [opt[:30] for opt in selected["options"][:4]]
+    return selected
+
+
+def _cmd_poll(args: argparse.Namespace) -> int:
+    """Generate a weekly 4-option LinkedIn Poll draft and optionally send it to Telegram."""
+    from scripts import settings
+
+    cfg = settings.load()
+    poll_cfg = cfg.get("weekly_poll") if isinstance(cfg.get("weekly_poll"), dict) else {}
+    duration_days = int(poll_cfg.get("duration_days", 7) or 7)
+    today = datetime.datetime.now().strftime("%Y-%m-%d")
+
+    poll_data = _build_weekly_linkedin_poll(
+        topic=getattr(args, "topic", None),
+        duration_days=duration_days,
+    )
+    poll_payload = {
+        "date": today,
+        "platform": "linkedin",
+        "type": "weekly_poll",
+        "slot": str(poll_cfg.get("slot") or "17:00"),
+        "day_of_week": str(poll_cfg.get("day_of_week") or "Wednesday"),
+        **poll_data,
+    }
+
+    active_profile = (getattr(args, "profile", None) or os.environ.get("OMNIPOST_PROFILE") or "").strip()
+    if active_profile and active_profile != "default":
+        draft_dir = settings.data_dir("drafts", profile=active_profile)
+    elif ROOT != Path(__file__).resolve().parent.parent:
+        draft_dir = ROOT / "drafts"
+    else:
+        draft_dir = settings.data_dir("drafts")
+    draft_file = draft_dir / f"{today}_linkedin_poll.json"
+    draft_file.parent.mkdir(parents=True, exist_ok=True)
+    draft_file.write_text(json.dumps(poll_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    options_block = "\n".join(f"  {i}. {opt}" for i, opt in enumerate(poll_payload["options"], 1))
+    formatted = (
+        f"{poll_payload['framing']}\n\n"
+        f"Poll Question: {poll_payload['question']}\n"
+        f"{options_block}\n"
+        f"Duration: {poll_payload['duration_days']} days\n\n"
+        f"{poll_payload['cta']}"
+    )
+
+    if getattr(args, "json", False):
+        print(json.dumps(poll_payload, indent=2, ensure_ascii=False))
+    else:
+        print("=" * 60)
+        print("Weekly LinkedIn Poll Draft")
+        print("=" * 60)
+        print(formatted)
+        print(f"\nSaved to: {draft_file}")
+
+    send_telegram = bool(getattr(args, "telegram", False)) and not bool(getattr(args, "dry_run", False))
+    if send_telegram:
+        from scripts import notify_webhook
+        sent = notify_webhook.dispatch_webhook(
+            event_type="weekly_poll",
+            title=f"Weekly LinkedIn Poll Draft ({today})",
+            message=formatted,
+            metadata={"draft": str(draft_file), "slot": poll_payload["slot"]},
+        )
+        print(f"[TELEGRAM] {'Sent' if sent else 'Skipped (not configured)'}")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -711,9 +887,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_analytics.set_defaults(func=_cmd_analytics)
 
     # radar
-    p_radar = subparsers.add_parser("radar", parents=[profile_parent], help="Find trending AI/automation posts on X/Threads for manual reply/quote growth")
-    p_radar.add_argument("--limit", type=int, default=5, help="Number of opportunities per platform (default: 5)")
+    p_radar = subparsers.add_parser(
+        "radar",
+        parents=[profile_parent],
+        help="Scan X, LinkedIn, Threads, and Bluesky for high-signal AI/automation leads and reply opportunities",
+    )
+    p_radar.add_argument("--per-platform", type=int, default=5, help="Target opportunities per platform (default: 5)")
+    p_radar.add_argument("--limit", type=int, default=20, help="Maximum total opportunities to surface (default: 20)")
+    p_radar.add_argument("--max-age-days", type=float, default=3.0, help="Maximum post age in days (default: 3.0)")
+    p_radar.add_argument("--min-score", type=float, default=35.0, help="Minimum priority score gate 0-100 (default: 35.0)")
+    p_radar.add_argument("--telegram", action="store_true", help="Send formatted radar digest to Telegram")
+    p_radar.add_argument("--platforms", help="Optional comma-separated platforms (e.g. x,linkedin,threads,bluesky)")
+    p_radar.add_argument("--no-llm", action="store_true", help="Skip LLM intent classification and reply drafting")
     p_radar.set_defaults(func=_cmd_radar)
+
+    # poll
+    p_poll = subparsers.add_parser("poll", parents=[profile_parent], help="Generate a weekly 4-option LinkedIn Poll draft")
+    p_poll.add_argument("--topic", help="Optional focus topic for the poll")
+    p_poll.add_argument("--dry-run", action="store_true", help="Preview draft without sending Telegram notification")
+    p_poll.add_argument("--telegram", action="store_true", help="Send the poll draft to Telegram for review")
+    p_poll.add_argument("--json", action="store_true", help="Output poll draft as JSON")
+    p_poll.set_defaults(func=_cmd_poll)
 
     return parser
 

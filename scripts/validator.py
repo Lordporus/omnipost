@@ -391,6 +391,16 @@ HUMANITY_THRESHOLD = 70
 
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _HASHTAG_RE = re.compile(r"(?<!\w)#\w+")
+_BOILERPLATE_LEAK_RE = re.compile(
+    r"(?:"
+    r"\b(?:Star|Fork|Watch)\s+[A-Za-z0-9_.-]+\s*/\s*[A-Za-z0-9_.-]+\b"
+    r"|(?:^|\n)\s*#{1,6}\s+\S+"
+    r"|\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)"
+    r"|\b(?:Skip to content|Navigation Menu|Toggle navigation|Notifications\s+Fork\s+Star)\b"
+    r"|(?:arXiv:\d+\.\d+(?:v\d+)?|Announce Type:|Abstract:|Article URL:|Comments URL:)"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _has_concrete_token(text: str) -> bool:
@@ -475,12 +485,8 @@ def score_humanity(text: str, platform: str = "x") -> tuple[int, list[str]]:
         violations.append(f"Abstract tricolon: '{tricolon}'")
         score -= 10
 
-    metadata_re = re.compile(
-        r"(?:arXiv:\d+\.\d+(?:v\d+)?|Announce Type:|Abstract:|Article URL:|Comments URL:)",
-        re.IGNORECASE,
-    )
-    if metadata_re.search(body):
-        violations.append("Raw feed/scraper metadata leaked into post")
+    if _BOILERPLATE_LEAK_RE.search(body):
+        violations.append("Raw scraper metadata / GitHub boilerplate leaked into post")
         score -= 35
 
     return max(0, min(100, score)), violations
@@ -792,13 +798,9 @@ def validate_draft_guardrails(
             if raise_on_error:
                 raise HumanityGateError(msg)
 
-    # 9. Scraper metadata leakage and broken-word endings
-    metadata_leak_re = re.compile(
-        r"(?:arXiv:\d+\.\d+(?:v\d+)?|Announce Type:|Abstract:|Article URL:|Comments URL:)",
-        re.IGNORECASE,
-    )
-    if metadata_leak_re.search(text):
-        msg = "Draft contains raw scraper metadata markers (arXiv, Announce Type, Abstract, URL)."
+    # 9. Scraper/GitHub boilerplate leakage and broken-word endings
+    if _BOILERPLATE_LEAK_RE.search(text):
+        msg = "Draft contains raw scrape/GitHub boilerplate or scraper metadata markers."
         errors.append(msg)
         if raise_on_error:
             raise GuardRailError(msg)

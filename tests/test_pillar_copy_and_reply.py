@@ -442,3 +442,146 @@ def test_load_recent_topic_fingerprints_and_filter_unseen(tmp_path):
     assert len(filtered) == 1
     assert filtered[0]["title"] == "Fresh unseen automation workflow"
 
+
+def test_14_day_topic_dedup_blocks_repo_slug_and_no_fallback(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from scripts import generate
+
+    now = datetime.now(timezone.utc)
+    ten_days_ago = (now - timedelta(days=10)).strftime("%Y-%m-%d")
+    twenty_days_ago = (now - timedelta(days=20)).strftime("%Y-%m-%d")
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "posts": [
+                    {
+                        "date": ten_days_ago,
+                        "headline": "BaaRai/ARTEX: Autonomous routing",
+                        "repo_url": "https://github.com/BaaRai/ARTEX",
+                    },
+                    {
+                        "date": twenty_days_ago,
+                        "headline": "Old expired topic from twenty days ago",
+                        "url": "https://example.com/old-topic",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    drafts_dir = tmp_path / "drafts"
+    drafts_dir.mkdir()
+    (drafts_dir / f"{ten_days_ago}.json").write_text(
+        json.dumps(
+            {
+                "date": ten_days_ago,
+                "slots": [
+                    {
+                        "slot": "13:00",
+                        "headline": "Inside Lovable: Engineering the $13B Vibe Coding Machine",
+                        "text": "X copy",
+                        "reply_text": "Source: https://example.com/lovable-deep-dive",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fps = generate.load_recent_topic_fingerprints(days=14, state_path=state_file, drafts_dir=drafts_dir)
+    # Matching by repo slug even with different title/URL format, and matching 10-day-old draft slot
+    seen_items = [
+        {"title": "Star BaaRai / ARTEX", "url": "https://news.ycombinator.com/item?id=999"},
+        {"title": "Different title", "url": "https://example.com/lovable-deep-dive"},
+    ]
+    assert generate.filter_unseen_items(seen_items, fps) == []
+
+    # 20-day-old topic is outside the 14-day window and allowed again
+    expired_item = [{"title": "Old expired topic from twenty days ago", "url": "https://example.com/old-topic"}]
+    assert len(generate.filter_unseen_items(expired_item, fps)) == 1
+
+
+def test_boilerplate_sanitizer_and_validator_rejection():
+    from scripts import llm, validator
+
+    dirty = (
+        "Skip to content\n"
+        "Star BaaRai / ARTEX 1.4k\n"
+        "[![Build](https://img.shields.io/badge/build-passing-green)](https://example.com)\n"
+        "## Features\n"
+        "Built a fast Twilio + n8n voice agent router 🚀🔥"
+    )
+    cleaned = llm.sanitize_scrape_boilerplate(dirty)
+    assert "Star BaaRai" not in cleaned
+    assert "Skip to content" not in cleaned
+    assert "##" not in cleaned
+    assert "🚀" not in cleaned
+    assert "Twilio + n8n voice agent router" in cleaned
+
+    score, violations = validator.score_humanity(
+        "Star BaaRai / ARTEX is great. Short line.",
+        platform="x",
+    )
+    assert score < 70
+    assert any("boilerplate" in v.lower() for v in violations)
+
+    ok, errors = validator.validate_draft_guardrails(
+        "## Features\nStar BaaRai / ARTEX cuts latency by 40ms. Short.",
+        cfg={"humanity_gate": False},
+        platform="x",
+        raise_on_error=False,
+        check_measured=False,
+    )
+    assert ok is False
+    assert any("boilerplate" in e.lower() for e in errors)
+
+
+def test_link_in_reply_placement_and_build_in_public_prompt():
+    from scripts import llm
+
+    prompt = llm.build_system_prompt()
+    assert "Day X" in prompt
+    assert "Insight #N" in prompt
+    assert "180-260" in prompt
+    assert "choice question" in prompt
+
+    raw_json = json.dumps(
+        {
+            "headline": "Twilio Voice AI latency drop",
+            "body": "Cut Twilio + n8n voice turn latency from 920ms to 380ms in production.",
+            "points": ["Streaming STT saved 540ms", "20ms audio frame buffer"],
+            "takeaway": "Measure p95 turn latency before scaling agents.",
+            "category": "TECH INSIGHT",
+            "x": (
+                "Day 12 of Voice AI in prod: streaming STT cut Twilio turn latency from 920ms to 380ms.\n\n"
+                "See https://github.com/acme/voice-router\n\n"
+                "Where does your p95 latency spike?"
+            ),
+            "linkedin": (
+                "Day 12 of shipping Voice AI agents on Twilio and n8n.\n\n"
+                "We cut turn latency from 920ms to 380ms by streaming STT.\n\n"
+                "Full repo: https://github.com/acme/voice-router\n\n"
+                "Which do you optimize first: STT streaming or LLM token speed?\n\n"
+                "#VoiceAI #Twilio #n8n"
+            ) + (" " * 260),
+            "threads": (
+                "Insight #4: most Voice AI latency is audio buffering, not the LLM. "
+                "Cut our Twilio + n8n pipeline from 920ms to 380ms without swapping models. "
+                "Check https://github.com/acme/voice-router — do you buffer or stream?"
+            ),
+            "bluesky": (
+                "Cut Twilio + n8n Voice AI turn latency from 920ms to 380ms by streaming STT "
+                "instead of waiting for end-of-utterance. #BuildInPublic #OpenSource"
+            ),
+        }
+    )
+
+    parsed = llm.parse_llm_json(raw_json)
+    assert "https://" not in parsed["x"]
+    assert "https://" not in parsed["linkedin"]
+    assert "https://" not in parsed["threads"]
+    assert "https://github.com/acme/voice-router" in parsed["reply_text"]
+
+
